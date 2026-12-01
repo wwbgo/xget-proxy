@@ -45,10 +45,11 @@ jobs:
           if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath (Join-Path $dir 'ISCC.exe'))) {
               throw "Inno Setup installation failed: $($process.ExitCode)"
           }
-          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build installer
-        run: ./scripts/package-windows.ps1 -ExpectedTag $env:GITHUB_REF_NAME
+        run: |
+          $compiler = Join-Path $env:RUNNER_TEMP 'Inno Setup/ISCC.exe'
+          ./scripts/package-windows.ps1 -Compiler $compiler -ExpectedTag $env:GITHUB_REF_NAME
 
       - name: Verify install and uninstall on the runner
         shell: pwsh

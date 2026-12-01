@@ -18,7 +18,8 @@ try {
         throw "Tag '$ExpectedTag' does not match Cargo version '$version'."
     }
 
-    $iscc = (Get-Command -Name $Compiler -CommandType Application -ErrorAction Stop).Source
+    $iscc = (Get-Command -Name $Compiler -CommandType Application -ErrorAction Stop |
+        Select-Object -First 1).Source
     # Use the same output path as the installer script even if the caller sets CARGO_TARGET_DIR.
     cargo build --locked --release --bins --target-dir target
     $cliVersion = & './target/release/xget-proxy.exe' --version
