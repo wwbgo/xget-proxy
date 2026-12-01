@@ -12,6 +12,7 @@ DefaultDirName={localappdata}\Programs\xget-proxy
 DisableProgramGroupPage=yes
 OutputBaseFilename=xget-proxy-{#AppVersion}-win-x64-setup
 VersionInfoVersion={#AppVersion}
+SetupIconFile=..\assets\xget-proxy.ico
 UninstallDisplayIcon={app}\xget-proxy-gui.exe
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
