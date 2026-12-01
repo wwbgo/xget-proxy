@@ -226,7 +226,6 @@ pub fn run_desktop_app(
         &mi_status,
         &PredefinedMenuItem::separator(),
         &mi_toggle,
-        &mi_restart,
         &mi_sysproxy,
         &PredefinedMenuItem::separator(),
         &mi_copy_env,
@@ -239,10 +238,19 @@ pub fn run_desktop_app(
 
     let initial_snap = controller.snapshot();
     let mut current_icon_state = icon_state_for(&initial_snap.status);
+    sync_tray_items(
+        &initial_snap,
+        &tray_menu,
+        &mi_status,
+        &mi_toggle,
+        &mi_restart,
+        &mi_sysproxy,
+        &mi_install_ca,
+    );
 
     let mut tray_icon = Some(
         TrayIconBuilder::new()
-            .with_menu(Box::new(tray_menu))
+            .with_menu(Box::new(tray_menu.clone()))
             .with_tooltip(format_tooltip(&initial_snap))
             .with_icon(make_tray_icon(current_icon_state)?)
             .build()
@@ -271,15 +279,6 @@ pub fn run_desktop_app(
         .with_url(&ui_url)
         .build(&window)
         .map_err(|e| anyhow!("failed to initialize WebView2 window: {}", e))?;
-
-    // Sync initial menu labels
-    sync_tray_items(
-        &initial_snap,
-        &mi_status,
-        &mi_toggle,
-        &mi_sysproxy,
-        &mi_install_ca,
-    );
 
     // Keep track of menu IDs
     let id_show = mi_show.id().clone();
@@ -312,7 +311,15 @@ pub fn run_desktop_app(
             }
             Event::UserEvent(UserEvent::RefreshTray) => {
                 let snap = controller.snapshot();
-                sync_tray_items(&snap, &mi_status, &mi_toggle, &mi_sysproxy, &mi_install_ca);
+                sync_tray_items(
+                    &snap,
+                    &tray_menu,
+                    &mi_status,
+                    &mi_toggle,
+                    &mi_restart,
+                    &mi_sysproxy,
+                    &mi_install_ca,
+                );
                 if let Some(ref tray) = tray_icon {
                     let _ = tray.set_tooltip(Some(format_tooltip(&snap)));
                     let next_state = icon_state_for(&snap.status);
@@ -347,7 +354,7 @@ pub fn run_desktop_app(
                 } else if id == id_restart {
                     let ctrl = controller.clone();
                     rt.spawn(async move {
-                        if let Err(e) = ctrl.restart().await {
+                        if let Err(e) = ctrl.restart_if_running().await {
                             error!(error = %e, "tray restart proxy failed");
                         }
                     });
@@ -417,8 +424,10 @@ fn format_tooltip(snap: &crate::controller::ControllerSnapshot) -> String {
 
 fn sync_tray_items(
     snap: &crate::controller::ControllerSnapshot,
+    menu: &Menu,
     mi_status: &MenuItem,
     mi_toggle: &MenuItem,
+    mi_restart: &MenuItem,
     mi_sysproxy: &CheckMenuItem,
     mi_install_ca: &MenuItem,
 ) {
@@ -449,6 +458,20 @@ fn sync_tray_items(
         }
     }
 
+    let items = menu.items();
+    let restart_visible = items.iter().any(|item| item.id() == mi_restart.id());
+    let result = match (snap.status == ProxyRunState::Running, restart_visible) {
+        (true, false) => match items.iter().position(|item| item.id() == mi_toggle.id()) {
+            Some(toggle_pos) => menu.insert(mi_restart, toggle_pos + 1),
+            None => Ok(()),
+        },
+        (false, true) => menu.remove(mi_restart),
+        _ => Ok(()),
+    };
+    if let Err(e) = result {
+        error!(error = %e, "could not update tray restart item");
+    }
+
     mi_sysproxy.set_checked(snap.sysproxy_pac_managed);
     mi_sysproxy.set_enabled(snap.sysproxy_pac_managed || snap.mode_a_addr.is_some());
 
@@ -458,4 +481,86 @@ fn sync_tray_items(
     } else {
         "一键安装 Root CA 证书"
     });
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use tray_icon::menu::ContextMenu;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetMenuItemCount, GetMenuStringW, HMENU, MF_BYPOSITION,
+    };
+
+    #[tokio::test]
+    async fn native_tray_only_shows_restart_while_the_proxy_runs() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("xget-tray-{}", rand::random::<u64>()));
+        let mut cfg = Config::default();
+        cfg.ca.dir = Some(dir.join("ca"));
+        cfg.proxy.listen_addr = "127.0.0.1:0".into();
+        let controller = ProxyController::new(cfg, Some(dir.join("config.toml"))).unwrap();
+
+        let menu = Menu::new();
+        let status = MenuItem::new("状态", false, None);
+        let toggle = MenuItem::new("启停", true, None);
+        let restart = MenuItem::new("重启代理", true, None);
+        let pac = CheckMenuItem::new("PAC", true, false, None);
+        let install_ca = MenuItem::new("证书", true, None);
+        menu.append_items(&[&status, &toggle, &restart, &pac, &install_ca])
+            .unwrap();
+        let popup = menu.clone();
+        let refresh = || {
+            sync_tray_items(
+                &controller.snapshot(),
+                &menu,
+                &status,
+                &toggle,
+                &restart,
+                &pac,
+                &install_ca,
+            );
+        };
+        let labels = || {
+            let handle = popup.hpopupmenu() as HMENU;
+            let count = unsafe { GetMenuItemCount(handle) };
+            assert!(count > 0);
+            (1..count)
+                .map(|i| {
+                    let mut text = [0_u16; 256];
+                    let len = unsafe {
+                        GetMenuStringW(
+                            handle,
+                            i as u32,
+                            text.as_mut_ptr(),
+                            text.len() as i32,
+                            MF_BYPOSITION,
+                        )
+                    };
+                    assert!(len > 0);
+                    String::from_utf16(&text[..len as usize]).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        refresh();
+        assert_eq!(&labels()[..2], ["启动代理", "PAC"]);
+        controller.start().await.unwrap();
+        refresh();
+        refresh();
+        let running_labels = labels();
+        assert_eq!(running_labels.len(), 4);
+        assert_eq!(&running_labels[..3], ["停止代理", "重启代理", "PAC"]);
+        let address = controller.snapshot().mode_a_addr;
+        let changes = controller.subscribe_changes();
+        controller.restart_if_running().await.unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(controller.status(), ProxyRunState::Running);
+        assert_eq!(controller.snapshot().mode_a_addr, address);
+        controller.stop().await.unwrap();
+        controller.restart_if_running().await.unwrap();
+        assert_eq!(controller.status(), ProxyRunState::Stopped);
+        refresh();
+        assert_eq!(&labels()[..2], ["启动代理", "PAC"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

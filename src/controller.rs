@@ -449,17 +449,33 @@ impl ProxyController {
 
     pub async fn restart(self: &Arc<Self>) -> Result<()> {
         let mut runtime = self.runtime.lock().await;
+        self.restart_locked(&mut runtime).await
+    }
+
+    pub(crate) async fn restart_if_running(self: &Arc<Self>) -> Result<()> {
+        let mut runtime = self.runtime.lock().await;
+        if self.is_running()
+            && runtime.as_ref().is_some_and(|handle| {
+                !handle.join_handle.is_finished() && !*handle.shutdown_tx.borrow()
+            })
+        {
+            self.restart_locked(&mut runtime).await?;
+        }
+        Ok(())
+    }
+
+    async fn restart_locked(self: &Arc<Self>, runtime: &mut Option<RunningHandle>) -> Result<()> {
         let cfg = self.config();
         let cfg = preserve_bound_ports(cfg, runtime.as_ref().map(|h| h.addresses).unwrap_or_default());
-        let previous = self.stop_locked(&mut runtime).await?;
-        if let Err(e) = self.start_locked(&cfg, &mut runtime, ReservedSockets::default()).await {
+        let previous = self.stop_locked(runtime).await?;
+        if let Err(e) = self.start_locked(&cfg, runtime, ReservedSockets::default()).await {
             self.set_error(format!("重启代理失败：{e:#}"));
             return Err(e);
         }
         if !cfg.last_proxy_enabled {
             self.remember_proxy_state(true);
         }
-        self.resume_pac(previous, &runtime)
+        self.resume_pac(previous, runtime)
     }
 
     fn resume_pac(&self, previous: Option<Option<String>>, runtime: &Option<RunningHandle>) -> Result<()> {
