@@ -1,0 +1,129 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup override set 1.99.0
+          rustc -Vv
+
+      - name: Test
+        run: cargo test --locked --all-targets
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $download
+          $actual = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
+          if ($actual -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+              throw 'Inno Setup checksum mismatch.'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'Inno Setup'
+          $process = Start-Process -FilePath $download -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$dir`"") -PassThru -Wait
+          if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath (Join-Path $dir 'ISCC.exe'))) {
+              throw "Inno Setup installation failed: $($process.ExitCode)"
+          }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build installer
+        run: ./scripts/package-windows.ps1 -ExpectedTag $env:GITHUB_REF_NAME
+
+      - name: Verify install and uninstall on the runner
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $setup = Resolve-Path "target/release-installer/xget-proxy-$version-win-x64-setup.exe"
+          $dir = Join-Path $env:RUNNER_TEMP 'xget-proxy install smoke test'
+          $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+          $process = Start-Process -FilePath $setup.Path -ArgumentList ($silent + "/DIR=`"$dir`"") -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
+          try {
+              foreach ($exe in 'xget-proxy.exe', 'xget-proxy-gui.exe') {
+                  $built = (Get-FileHash -LiteralPath "target/release/$exe").Hash
+                  $installed = (Get-FileHash -LiteralPath (Join-Path $dir $exe)).Hash
+                  if ($installed -ne $built) { throw "Installer payload mismatch: $exe" }
+              }
+              if ((& (Join-Path $dir 'xget-proxy.exe') --version) -cne "xget-proxy $version") {
+                  throw 'Installed CLI version mismatch.'
+              }
+          } finally {
+              $uninstaller = Get-ChildItem -LiteralPath $dir -Filter 'unins*.exe' -File | Select-Object -First 1
+              if (!$uninstaller) { throw 'Uninstaller missing.' }
+              $process = Start-Process -FilePath $uninstaller.FullName -ArgumentList $silent -PassThru -Wait
+              if ($process.ExitCode -ne 0) { throw "Uninstaller exited with $($process.ExitCode)" }
+          }
+          foreach ($exe in 'xget-proxy.exe', 'xget-proxy-gui.exe') {
+              if (Test-Path -LiteralPath (Join-Path $dir $exe)) { throw "Uninstall left $exe behind." }
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-installer
+          path: |
+            target/release-installer/*.exe
+            target/release-installer/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-installer
+          path: release
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        working-directory: release
+        run: |
+          setup="xget-proxy-${TAG#v}-win-x64-setup.exe"
+          sha256sum --check SHA256SUMS.txt
+          test -s "$setup"
+          test -s SHA256SUMS.txt
+          release_fields='isDraft,assets'
+          if ! state=$(gh release view "$TAG" --json "$release_fields"); then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --draft
+            state=$(gh release view "$TAG" --json "$release_fields")
+          fi
+          if jq -e '.isDraft' <<< "$state"; then
+            gh release upload "$TAG" "$setup" SHA256SUMS.txt --clobber
+            state=$(gh release view "$TAG" --json "$release_fields")
+            for asset in "$setup" SHA256SUMS.txt; do
+              jq -e --arg name "$asset" --argjson size "$(stat -c %s "$asset")" \
+                '.assets | any(.name == $name and .size == $size and .state == "uploaded")' <<< "$state"
+            done
+            gh release edit "$TAG" --draft=false
+          fi
+          gh release view "$TAG" --json "$release_fields" | jq -e --arg name "$setup" \
+            '(.isDraft | not) and (.assets | any(.name == $name and .state == "uploaded")) and (.assets | any(.name == "SHA256SUMS.txt" and .state == "uploaded"))'

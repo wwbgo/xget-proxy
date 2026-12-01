@@ -1,0 +1,68 @@
+# xget-proxy configuration
+# Place as ./xget-proxy.toml or %LOCALAPPDATA%\xget-proxy\config.toml,
+# or pass via: xget-proxy --config path/to/config.toml
+
+[xget]
+# Ordered list of Xget nodes. Add your own Cloudflare Workers deployment first
+# to avoid public node Cloudflare 429 rate limits.
+nodes = [
+    "https://xget.xi-xu.me",
+]
+# Concurrency & pacing guard against public-node 429 rate limiting
+max_concurrency = 2
+min_interval_ms = 300
+max_retries = 4
+base_backoff_ms = 1500
+max_backoff_ms = 20000
+connect_timeout_secs = 15
+request_timeout_secs = 60
+# Buffer request bodies up to 1 MiB (e.g. git-upload-pack POST) so they can be retried on 429
+max_retry_body_bytes = 1048576
+# Optional proxy used ONLY to reach Xget nodes (leave commented for direct access;
+# system HTTP_PROXY is ignored to prevent infinite proxy loops).
+# upstream_proxy = "http://127.0.0.1:7897"
+
+[proxy]
+# Mode A: Selective MITM HTTP/HTTPS forward proxy (no Admin privileges required)
+enabled = true
+listen_addr = "127.0.0.1:17890"
+# Optional chained proxy for non-Xget domains (TCP tunnel passthrough without TLS decryption)
+# passthrough_proxy = "http://127.0.0.1:7897"
+
+[transparent]
+# Mode B: Hosts + local SNI transparent proxy (requires Administrator privileges)
+# Can also be turned on at runtime with: xget-proxy --hosts  or  xget-proxy --hosts-only
+enabled = false
+bind_ip = "127.0.0.2"
+https_port = 443
+http_port = 80
+manage_hosts = true
+
+[routing]
+# Built-in platform keys (run `xget-proxy platforms` to inspect the full catalog).
+# Use ["all"] to enable every built-in platform.
+enabled_platforms = [
+    "gh",          # github.com
+    "gh-raw",      # raw.githubusercontent.com -> /gh/<owner>/<repo>/raw/<ref>/<path>
+    "gist",        # gist.github.com
+    "gl",          # gitlab.com
+    "hf",          # huggingface.co
+    "pypi",        # pypi.org
+    "pypi-files",  # files.pythonhosted.org
+    "npm",         # registry.npmjs.org
+    "crates",      # crates.io (/api/v1/crates/*)
+    "golang",      # proxy.golang.org
+]
+disabled_platforms = []
+
+# Optional custom host -> Xget prefix mappings:
+# [[routing.custom_rules]]
+# host = "example.org"
+# prefix = "/custom"
+
+[ca]
+# Custom directory for ca.crt and ca.key (defaults to %LOCALAPPDATA%\xget-proxy\ca)
+# dir = "D:/github/xget-proxy/.ca"
+
+[logging]
+level = "info"

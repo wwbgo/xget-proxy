@@ -1,0 +1,11 @@
+/target
+/xget-proxy.toml
+/.ca/
+ca.key
+ca.crt
+*.pem
+*.pfx
+*.p12
+.env
+.env.*
+*.log
