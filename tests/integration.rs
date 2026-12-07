@@ -130,14 +130,13 @@ async fn mode_a_mitm_failover_429_and_mode_b_sni_transparent() {
     let proxy_a_addr = state_a.bound_addr;
     let handle_a = tokio::spawn(serve_forward_proxy(listener_a, state_a, rx.clone()));
 
-    // Start Mode B on ephemeral ports (no Admin needed for ephemeral port on 127.0.0.2!)
+    // Use the platform's default loopback IP and an ephemeral HTTPS port.
     let trans_cfg = TransparentConfig {
         enabled: true,
-        bind_ip: "127.0.0.2".into(),
         https_port: 0,
         http_port: 0,
         manage_hosts: false,
-        hosts_path: None,
+        ..TransparentConfig::default()
     };
     let listeners_b = bind_transparent_proxy(&trans_cfg).await.unwrap();
     let trans_https_addr = listeners_b.https_addr;
@@ -208,7 +207,7 @@ async fn mode_a_mitm_failover_429_and_mode_b_sni_transparent() {
         "https://github.com/org/repo/final"
     );
 
-    // --- Test 5: Mode B transparent SNI proxy (simulates hosts -> 127.0.0.2 without any proxy env!) ---
+    // --- Test 5: Mode B transparent SNI proxy (simulates hosts without proxy env) ---
     let client_b = reqwest::Client::builder()
         .no_proxy()
         .add_root_certificate(reqwest_ca)
