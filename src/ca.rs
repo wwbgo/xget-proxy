@@ -70,9 +70,14 @@ impl CertAuthority {
     pub fn load_or_create(dir: &Path) -> Result<Self> {
         let cert_path = Self::cert_path_in(dir);
         let key_path = Self::key_path_in(dir);
-        if cert_path.exists() && key_path.exists() {
+        let cert_exists = cert_path.try_exists()?;
+        let key_exists = key_path.try_exists()?;
+        if cert_exists && key_exists {
             Self::load(dir)
         } else {
+            #[cfg(target_os = "macos")]
+            anyhow::ensure!(!cert_exists && !key_exists,
+                "The local Root CA is incomplete. Restore the missing file, or remove the old trust before running ca init --force.");
             Self::generate_and_save(dir)
         }
     }
@@ -381,11 +386,35 @@ pub fn install_root_ca(cert_path: &Path, machine: bool) -> Result<String> {
     { install_windows_root_ca(cert_path, machine) }
 }
 
-pub fn uninstall_root_ca(cert_path: &Path, machine: bool) -> Result<String> {
+pub fn rotate_root_ca(dir: &Path) -> Result<CertAuthority> {
+    rotate_ca_with_check(dir, |cert_path| {
+        #[cfg(target_os = "macos")]
+        for machine in [false, true] {
+            if darwin::has_trust_entry(cert_path, machine)
+                .with_context(|| format!("Cannot verify existing Root CA trust in {}", trust_store_name(machine)))? {
+                let command = if machine { "xget-proxy ca uninstall --machine" } else { "xget-proxy ca uninstall" };
+                return Err(anyhow!("Existing Root CA has trust settings in {}. Run `{command}` before rotating it.", trust_store_name(machine)));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cert_path;
+        Ok(())
+    })
+}
+
+fn rotate_ca_with_check(dir: &Path, check: impl FnOnce(&Path) -> Result<()>) -> Result<CertAuthority> {
+    let cert_path = CertAuthority::cert_path_in(dir);
+    if cert_path.try_exists()? {
+        check(&cert_path)?;
+    }
+    CertAuthority::generate_and_save(dir)
+}
+
+pub fn uninstall_root_ca(cert_path: &Path, machine: bool) -> Result<Option<String>> {
     #[cfg(target_os = "macos")]
     { darwin::uninstall(cert_path, machine) }
     #[cfg(not(target_os = "macos"))]
-    { let _ = cert_path; uninstall_windows_root_ca(machine) }
+    { let _ = cert_path; uninstall_windows_root_ca(machine).map(Some) }
 }
 
 pub fn is_root_ca_installed(cert_path: &Path, machine: bool) -> bool {
@@ -443,6 +472,21 @@ mod tests {
     use rustls::client::WebPkiServerVerifier;
     use rustls::RootCertStore;
     use rustls_pki_types::{ServerName, UnixTime};
+
+    #[test]
+    fn rotation_preserves_the_old_ca_when_trust_cannot_be_cleared() {
+        let dir = std::env::temp_dir().join(format!("xget-ca-rotation-{:032x}", rand::random::<u128>()));
+        CertAuthority::generate_and_save(&dir).unwrap();
+        let old_cert = fs::read(CertAuthority::cert_path_in(&dir)).unwrap();
+        let old_key = fs::read(CertAuthority::key_path_in(&dir)).unwrap();
+        let result = rotate_ca_with_check(&dir, |_| Err(anyhow!("old CA is still trusted")));
+        assert!(result.is_err());
+        assert_eq!(fs::read(CertAuthority::cert_path_in(&dir)).unwrap(), old_cert);
+        assert_eq!(fs::read(CertAuthority::key_path_in(&dir)).unwrap(), old_key);
+        rotate_ca_with_check(&dir, |_| Ok(())).unwrap();
+        assert_ne!(fs::read(CertAuthority::cert_path_in(&dir)).unwrap(), old_cert);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn ca_roundtrip_and_leaf_verification() {

@@ -100,6 +100,7 @@ pub struct ControllerSnapshot {
     pub ca_installed_machine: bool,
     pub sysproxy: SysProxyState,
     pub sysproxy_pac_managed: bool,
+    pub sysproxy_pac_cleanup_pending: bool,
     pub platforms: Vec<PlatformInfo>,
     pub active_hosts: Vec<String>,
     pub windows: bool,
@@ -654,7 +655,7 @@ impl ProxyController {
     pub fn uninstall_ca(&self, machine: bool) -> Result<String> {
         let out = ca::uninstall_root_ca(&self.ca.cert_path(), machine)?;
         self.refresh_ca_status();
-        Ok(out)
+        Ok(out.unwrap_or_else(|| "本地 Root CA 未在所选信任库中找到".into()))
     }
 
     pub fn refresh_ca_status(&self) {
@@ -767,7 +768,7 @@ impl ProxyController {
             .unwrap_or(0);
 
         let sysproxy = self.sysproxy.read_system_state();
-        let sysproxy_pac_managed = self.sysproxy.is_managed_active();
+        let (sysproxy_pac_managed, sysproxy_pac_cleanup_pending) = self.sysproxy.managed_status(&sysproxy);
 
         ControllerSnapshot {
             status: meta.status,
@@ -785,6 +786,7 @@ impl ProxyController {
             ca_installed_machine: meta.ca_installed_machine,
             sysproxy,
             sysproxy_pac_managed,
+            sysproxy_pac_cleanup_pending,
             platforms,
             active_hosts: router.active_hosts(),
             windows: cfg!(windows),

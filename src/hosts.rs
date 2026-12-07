@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::fs;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
@@ -99,7 +100,7 @@ pub fn read_managed_entries(path: &Path) -> Result<Vec<String>> {
 pub fn clean_hosts_file(path: &Path) -> Result<bool> {
     let existing = fs::read_to_string(path)
         .with_context(|| format!("failed to read hosts file {}", path.display()))?;
-    if !existing.contains(BEGIN_MARKER) {
+    if !existing.lines().any(|line| line.trim() == BEGIN_MARKER) {
         return Ok(false);
     }
     let cleaned = strip_managed_block(&existing);
@@ -111,10 +112,24 @@ fn write_hosts(path: &Path, expected: &str, updated: &str) -> Result<()> {
     if expected == updated { return Ok(()); }
     #[cfg(target_os = "macos")]
     if path == Path::new("/etc/hosts") || path == Path::new("/private/etc/hosts") {
-        return darwin::replace_system_hosts(expected, updated);
+        // Darwin replaces the inode atomically. Hold an advisory lock on the
+        // current inode through the privileged compare-and-replace.
+        let file = fs::File::open(path)?;
+        file.try_lock().context("system hosts is already being updated; retry the operation")?;
+        let result = darwin::replace_system_hosts(expected, updated);
+        drop(file);
+        return result;
     }
-    anyhow::ensure!(fs::read_to_string(path)? == expected, "hosts file changed; retry the operation");
-    fs::write(path, updated).with_context(|| format!("failed to write hosts file {}", path.display()))?;
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)
+        .with_context(|| format!("failed to open hosts file for writing: {}", path.display()))?;
+    file.try_lock().context("hosts file is already being updated; retry the operation")?;
+    let mut current = String::new();
+    file.read_to_string(&mut current)?;
+    anyhow::ensure!(current == expected, "hosts file changed; retry the operation");
+    file.rewind()?;
+    file.write_all(updated.as_bytes())?;
+    file.set_len(updated.len().try_into()?)?;
+    drop(file);
     flush_dns_cache();
     Ok(())
 }
@@ -136,7 +151,7 @@ pub fn flush_dns_cache() {
 /// RAII guard that writes managed hosts entries on creation and restores the hosts file on Drop.
 pub struct HostsGuard {
     path: PathBuf,
-    active: bool,
+    owner: Option<String>,
 }
 
 impl HostsGuard {
@@ -146,7 +161,13 @@ impl HostsGuard {
         anyhow::ensure!(hosts.iter().all(|host| !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))), "invalid domain in managed hosts entries");
         let existing = fs::read_to_string(&path)
             .with_context(|| format!("failed to read hosts file {}", path.display()))?;
-        let updated = apply_managed_block(&existing, bind_ip, hosts);
+        if hosts.is_empty() { return Ok(Self { path, owner: None }); }
+        anyhow::ensure!(!existing.lines().any(|line| line.trim() == BEGIN_MARKER),
+            "hosts already contains a managed block; stop the other instance or run hosts clean if it is stale");
+        let owner = format!("# xget-proxy owner: {:032x}", rand::random::<u128>());
+        let sep = if cfg!(windows) { "\r\n" } else { "\n" };
+        let updated = apply_managed_block(&existing, bind_ip, hosts).replacen(
+            &format!("{BEGIN_MARKER}{sep}"), &format!("{BEGIN_MARKER}{sep}{owner}{sep}"), 1);
         write_hosts(&path, &existing, &updated)
             .with_context(|| format!("Could not update hosts file {} (system file needs administrator authorization)", path.display()))?;
         info!(
@@ -155,18 +176,21 @@ impl HostsGuard {
             count = hosts.len(),
             "installed managed hosts entries"
         );
-        Ok(Self { path, active: true })
+        Ok(Self { path, owner: Some(owner) })
     }
 
     pub fn restore_now(&mut self) -> Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        let changed = clean_hosts_file(&self.path)?;
-        self.active = false;
-        if changed {
+        let Some(owner) = &self.owner else { return Ok(()) };
+        let existing = fs::read_to_string(&self.path)
+            .with_context(|| format!("failed to read hosts file {}", self.path.display()))?;
+        let mut lines = existing.lines();
+        let is_owned = lines.by_ref().find(|line| line.trim() == BEGIN_MARKER).is_some()
+            && lines.next() == Some(owner.as_str());
+        if is_owned {
+            write_hosts(&self.path, &existing, &strip_managed_block(&existing))?;
             info!(path = %self.path.display(), "restored hosts file");
         }
+        self.owner = None;
         Ok(())
     }
 }
@@ -195,6 +219,32 @@ mod tests {
         fs::remove_file(path).unwrap();
         assert!(ok);
         assert_eq!(content, baseline);
+    }
+
+    #[test]
+    fn a_second_guard_must_not_take_over_an_existing_hosts_block() {
+        let path = std::env::temp_dir().join(format!("xget-hosts-{:032x}", rand::random::<u128>()));
+        fs::write(&path, "127.0.0.1 localhost\n").unwrap();
+        let mut first = HostsGuard::install(path.clone(), "127.0.0.1", &["first.invalid".into()]).unwrap();
+        let second = HostsGuard::install(path.clone(), "127.0.0.1", &["second.invalid".into()]);
+        assert!(second.is_err());
+        assert_eq!(read_managed_entries(&path).unwrap(), ["127.0.0.1 first.invalid"]);
+        first.restore_now().unwrap();
+        assert!(read_managed_entries(&path).unwrap().is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_old_guard_cannot_clean_a_new_instances_block() {
+        let path = std::env::temp_dir().join(format!("xget-hosts-{:032x}", rand::random::<u128>()));
+        fs::write(&path, "127.0.0.1 localhost\n").unwrap();
+        let mut first = HostsGuard::install(path.clone(), "127.0.0.1", &["same.invalid".into()]).unwrap();
+        clean_hosts_file(&path).unwrap();
+        let mut second = HostsGuard::install(path.clone(), "127.0.0.1", &["same.invalid".into()]).unwrap();
+        first.restore_now().unwrap();
+        assert_eq!(read_managed_entries(&path).unwrap(), ["127.0.0.1 same.invalid"]);
+        second.restore_now().unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -76,10 +76,13 @@ mod platform {
             }
             return Err(error);
         }
-        let key = format!("trustList.{sha1}");
-        let Ok(record) = read_tool("/usr/bin/plutil", &["-extract", &key, "xml1", "-o", "-", path]) else {
+        let trust_list = read_tool("/usr/bin/plutil", &["-extract", "trustList", "xml1", "-o", "-", path])?;
+        let record_key = format!("<key>{sha1}</key>");
+        if !trust_list.lines().any(|line| line.trim() == record_key) {
             return Ok(None);
-        };
+        }
+        let key = format!("trustList.{sha1}");
+        let record = read_tool("/usr/bin/plutil", &["-extract", &key, "xml1", "-o", "-", path])?;
         // A per-certificate record without trustSettings means unrestricted root trust.
         if !record.contains("<key>trustSettings</key>") {
             return Ok(Some("[]".into()));
@@ -115,14 +118,36 @@ mod platform {
         Ok(output)
     }
 
-    pub(crate) fn uninstall(path: &Path, machine: bool) -> Result<String> {
+    pub(crate) fn has_trust_entry(path: &Path, machine: bool) -> Result<bool> {
+        let sha1 = certificate_sha1(path)?;
+        Ok(trust_entry(&sha1, machine, &Scratch::new()?)?.is_some())
+    }
+
+    fn certificate_sha1(path: &Path) -> Result<String> {
+        let scratch = Scratch::new()?;
+        let der = scratch.0.join("ca.der");
+        let (pem, _) = certificate(path)?;
+        let cert = rustls_pemfile::certs(&mut pem.as_bytes()).next().context("Missing Root CA")??;
+        fs::write(&der, cert.as_ref())?;
+        let hash = read_tool("/usr/bin/shasum", &["-a", "1", der.to_str().context("Temporary path is not UTF-8")?])?;
+        let hex = hash.split_whitespace().next().context("Missing certificate SHA-1")?;
+        ensure!(hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid certificate SHA-1");
+        Ok(hex.to_ascii_uppercase())
+    }
+
+    pub(crate) fn uninstall(path: &Path, machine: bool) -> Result<Option<String>> {
         let (pem, sha256) = certificate(path)?;
         let chain = keychain(machine)?;
         let listed = read_tool(SECURITY, &["find-certificate", "-a", "-Z", &chain])?;
-        let Some(sha1) = matching_sha1(&listed, &sha256) else { return Ok(String::new()) };
+        let matching = matching_sha1(&listed, &sha256);
+        let sha1 = match &matching {
+            Some(sha1) => sha1.clone(),
+            None => certificate_sha1(path)?,
+        };
         let trusted = trust_entry(&sha1, machine, &Scratch::new()?)?.is_some();
+        if !trusted && matching.is_none() { return Ok(None); }
         if machine {
-            return change_system_ca(&pem, Some((&sha256, trusted)));
+            return change_system_ca(&pem, Some((&sha256, trusted, matching.is_some()))).map(Some);
         }
         if trusted {
             let scratch = Scratch::new()?;
@@ -130,12 +155,16 @@ mod platform {
             fs::write(&cert, pem)?;
             read_tool(SECURITY, &["remove-trusted-cert", cert.to_str().context("Temporary path is not UTF-8")?])?;
         }
-        read_tool(SECURITY, &["delete-certificate", "-Z", &sha256, &chain])
+        if matching.is_some() {
+            read_tool(SECURITY, &["delete-certificate", "-Z", &sha256, &chain]).map(Some)
+        } else {
+            Ok(Some(String::new()))
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use platform::{install, installed, uninstall};
+pub(super) use platform::{has_trust_entry, install, installed, uninstall};
 
 #[cfg(test)]
 mod tests {

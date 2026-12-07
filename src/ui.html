@@ -341,6 +341,7 @@
           <span class="slider"></span>
         </label>
       </div>
+      <button id="pacCleanupBtn" class="sm" onclick="toggleSysProxy(false)" hidden>清理托管 PAC</button>
     </div>
     <div class="card">
       <div class="quick-row">
@@ -661,8 +662,11 @@ function updateLiveUI(s) {
   chkPac.checked = s.sysproxy_pac_managed;
   chkPac.disabled = !s.sysproxy_pac_managed && !s.mode_a_addr;
   const pacDesc = document.getElementById('pacDesc');
+  document.getElementById('pacCleanupBtn').hidden = s.sysproxy_pac_managed || !s.sysproxy_pac_cleanup_pending;
   if (s.sysproxy_pac_managed) {
     pacDesc.textContent = `已启用 PAC：${s.pac_url}`;
+  } else if (s.sysproxy_pac_cleanup_pending) {
+    pacDesc.textContent = '当前未使用本代理的 PAC；仍有托管配置可清理';
   } else if (!s.mode_a_addr) {
     pacDesc.textContent = '启动本地正向代理后可启用';
   } else {

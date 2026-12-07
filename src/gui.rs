@@ -218,6 +218,7 @@ pub fn run_desktop_app(
     let mi_toggle = MenuItem::new("停止代理", true, None);
     let mi_restart = MenuItem::new("重启代理", true, None);
     let mi_sysproxy = CheckMenuItem::new("系统代理 (PAC)", true, false, None);
+    let mi_pac_cleanup = MenuItem::new("清理托管 PAC", false, None);
     let mi_copy_env = MenuItem::new(if cfg!(windows) { "复制 PowerShell 代理命令" } else { "复制终端代理命令" }, true, None);
     let mi_install_ca = MenuItem::new("一键安装 Root CA 证书", true, None);
     let mi_open_cfg = MenuItem::new("打开配置文件", true, None);
@@ -243,6 +244,7 @@ pub fn run_desktop_app(
         &PredefinedMenuItem::separator(),
         &mi_toggle,
         &mi_sysproxy,
+        &mi_pac_cleanup,
         &PredefinedMenuItem::separator(),
         &mi_copy_env,
         &mi_install_ca,
@@ -264,14 +266,18 @@ pub fn run_desktop_app(
         &mi_install_ca,
     );
 
-    let mut tray_icon = Some(
-        TrayIconBuilder::new()
-            .with_menu(Box::new(tray_menu.clone()))
-            .with_tooltip(format_tooltip(&initial_snap))
-            .with_icon(make_tray_icon(current_icon_state)?)
-            .build()
-            .map_err(|e| anyhow!("failed to create system tray icon: {}", e))?,
-    );
+    mi_pac_cleanup.set_enabled(initial_snap.sysproxy_pac_cleanup_pending && !initial_snap.sysproxy_pac_managed);
+    let tray_builder = TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu.clone()))
+        .with_tooltip(format_tooltip(&initial_snap))
+        .with_icon(make_tray_icon(current_icon_state)?);
+    #[cfg(not(target_os = "macos"))]
+    let mut tray_icon = Some(tray_builder.build()
+        .map_err(|e| anyhow!("failed to create system tray icon: {}", e))?);
+    #[cfg(target_os = "macos")]
+    let mut tray_icon = None;
+    #[cfg(target_os = "macos")]
+    let mut tray_builder = Some(tray_builder);
 
     // Create desktop configuration window
     let window = WindowBuilder::new()
@@ -300,22 +306,36 @@ pub fn run_desktop_app(
     let id_toggle = mi_toggle.id().clone();
     let id_restart = mi_restart.id().clone();
     let id_sysproxy = mi_sysproxy.id().clone();
+    let id_pac_cleanup = mi_pac_cleanup.id().clone();
     let id_copy_env = mi_copy_env.id().clone();
     let id_install_ca = mi_install_ca.id().clone();
     let id_open_cfg = mi_open_cfg.id().clone();
     let id_open_dir = mi_open_dir.id().clone();
     let id_quit = mi_quit.id().clone();
 
+    #[cfg(target_os = "macos")]
+    let mut shut_down = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
             #[cfg(target_os = "macos")]
-            Event::NewEvents(tao::event::StartCause::Init) => app_menu.init_for_nsapp(),
+            Event::NewEvents(tao::event::StartCause::Init) => {
+                app_menu.init_for_nsapp();
+                if let Some(builder) = tray_builder.take() {
+                    match builder.build() {
+                        Ok(tray) => tray_icon = Some(tray),
+                        Err(e) => {
+                            controller.report_system_error(format!("无法创建菜单栏图标：{e}"));
+                            show_and_focus(&window);
+                        }
+                    }
+                }
+            }
             #[cfg(target_os = "macos")]
             Event::Reopen { has_visible_windows: false, .. } => show_and_focus(&window),
             #[cfg(target_os = "macos")]
-            Event::LoopDestroyed if tray_icon.is_some() => {
+            Event::LoopDestroyed if !shut_down => {
                 if let Err(e) = rt.block_on(controller.shutdown_all()) {
                     error!(error = %e, "macOS terminated before system settings could be restored");
                 }
@@ -347,6 +367,7 @@ pub fn run_desktop_app(
                     &mi_sysproxy,
                     &mi_install_ca,
                 );
+                mi_pac_cleanup.set_enabled(snap.sysproxy_pac_cleanup_pending && !snap.sysproxy_pac_managed);
                 if let Some(ref tray) = tray_icon {
                     let _ = tray.set_tooltip(Some(format_tooltip(&snap)));
                     let next_state = icon_state_for(&snap.status);
@@ -388,10 +409,11 @@ pub fn run_desktop_app(
                             error!(error = %e, "tray restart proxy failed");
                         }
                     });
-                } else if id == id_sysproxy {
+                } else if id == id_sysproxy || id == id_pac_cleanup {
                     let ctrl = controller.clone();
+                    let force_cleanup = id == id_pac_cleanup;
                     rt.spawn_blocking(move || {
-                        if let Err(e) = ctrl.set_sysproxy_pac(!ctrl.is_sysproxy_pac_managed()) {
+                        if let Err(e) = ctrl.set_sysproxy_pac(!force_cleanup && !ctrl.is_sysproxy_pac_managed()) {
                             error!(error = %e, "tray toggle system PAC failed");
                             ctrl.report_system_error(format!("系统 PAC 设置失败：{e:#}"));
                         }
@@ -419,6 +441,8 @@ pub fn run_desktop_app(
                 } else if quit {
                     match rt.block_on(controller.shutdown_all()) {
                         Ok(()) => {
+                            #[cfg(target_os = "macos")]
+                            { shut_down = true; }
                             tray_icon.take();
                             let _ = ui_shutdown_tx.send(true);
                             *control_flow = ControlFlow::Exit;

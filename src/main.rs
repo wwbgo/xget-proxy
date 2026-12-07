@@ -82,7 +82,7 @@ fn handle_ca_command(cfg: &Config, action: CaCommand) -> Result<()> {
     match action {
         CaCommand::Init { force } => {
             let ca = if force {
-                CertAuthority::generate_and_save(&ca_dir)?
+                ca::rotate_root_ca(&ca_dir)?
             } else {
                 CertAuthority::load_or_create(&ca_dir)?
             };
@@ -104,10 +104,12 @@ fn handle_ca_command(cfg: &Config, action: CaCommand) -> Result<()> {
             );
         }
         CaCommand::Uninstall { machine } => {
-            let out = ca::uninstall_root_ca(&CertAuthority::cert_path_in(&ca_dir), machine)?;
-            println!("Removed Root CA from {}.", ca::trust_store_name(machine));
-            if !out.trim().is_empty() {
-                println!("{}", out.trim());
+            match ca::uninstall_root_ca(&CertAuthority::cert_path_in(&ca_dir), machine)? {
+                Some(out) => {
+                    println!("Removed Root CA from {}.", ca::trust_store_name(machine));
+                    if !out.trim().is_empty() { println!("{}", out.trim()); }
+                }
+                None => println!("Local Root CA was not found in {}.", ca::trust_store_name(machine)),
             }
         }
         CaCommand::Status => {

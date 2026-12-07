@@ -47,7 +47,7 @@ fi
     authorize(script, &[expected, replacement])
 }
 
-pub(crate) fn change_system_ca(pem: &str, removal: Option<(&str, bool)>) -> Result<String> {
+pub(crate) fn change_system_ca(pem: &str, removal: Option<(&str, bool, bool)>) -> Result<String> {
     let script = r#"set -eu
 umask 077
 cert=$(/usr/bin/mktemp /private/var/tmp/xget-ca.XXXXXXXX)
@@ -59,11 +59,13 @@ else
     if [ "$3" = yes ]; then
         /usr/bin/security remove-trusted-cert -d "$cert"
     fi
-    /usr/bin/security delete-certificate -Z "$2" /Library/Keychains/System.keychain
+    if [ "$4" = yes ]; then
+        /usr/bin/security delete-certificate -Z "$2" /Library/Keychains/System.keychain
+    fi
 fi
 "#;
-    let (hash, trusted) = removal.unwrap_or(("", false));
-    authorize(script, &[pem, hash, if trusted { "yes" } else { "no" }])
+    let (hash, trusted, delete) = removal.unwrap_or(("", false, false));
+    authorize(script, &[pem, hash, if trusted { "yes" } else { "no" }, if delete { "yes" } else { "no" }])
 }
 
 pub(crate) enum PacOperation<'a> {

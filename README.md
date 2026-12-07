@@ -20,14 +20,14 @@
 ```sh
 shasum -a 256 -c SHA256SUMS-macos-arm64.txt
 # 将 VERSION 替换为下载的版本号
-VERSION=0.1.4
+VERSION=0.1.5
 tar -xzf "xget-proxy-$VERSION-macos-arm64.tar.gz"
 ```
 
 - **桌面版**：打开解压后的 `xget-proxy.app`。关闭窗口不停止代理；在菜单栏中选择“退出 xget-proxy”会先清理托管设置。应用未做 Apple 公证，首次打开可能被 Gatekeeper 拦截。核验来源后，可在“系统设置 → 隐私与安全性”里为该应用选择“仍要打开”，无需关闭 Gatekeeper。
 - **正向代理**：运行 `./xget-proxy`，设置 `export HTTPS_PROXY=http://127.0.0.1:17890 http_proxy=http://127.0.0.1:17890`，或启动桌面版代理后开启系统 PAC。PAC 应用于当前位置下已启用的网络服务；手动代理不变，停机时只恢复仍由应用接管的 PAC。若切换了网络位置，请先切回原位置再重试停止。
-- **Root CA**：在桌面版安装证书，或运行 `./xget-proxy ca install` 将证书添加到用户登录钥匙串并设为信任，按系统提示授权。显式加 `--machine` 操作系统钥匙串。卸载时执行 `./xget-proxy ca uninstall`（系统钥匙串同样加 `--machine`）；使用自带 CA 包的工具参见 `./xget-proxy ca env`。
-- **透明代理**：运行 `./xget-proxy --hosts` 或在桌面版启用透明模式，按提示授权修改 `/etc/hosts`。默认使用 `127.0.0.1:80/443`；端口须空闲。普通启动不需要用 `sudo`。强制退出后可运行 `./xget-proxy hosts clean`，并在“系统设置 → 网络 → 当前服务 → 详细信息 → 代理”中检查是否残留指向本机的 PAC。
+- **Root CA**：在桌面版安装证书，或运行 `./xget-proxy ca install` 将证书添加到用户登录钥匙串并设为信任，按系统提示授权。显式加 `--machine` 操作系统钥匙串。卸载时执行 `./xget-proxy ca uninstall`（系统钥匙串同样加 `--machine`）；使用自带 CA 包的工具参见 `./xget-proxy ca env`。轮换前先退出代理和桌面版，再从所有已安装的钥匙串卸载旧 CA，最后运行 `./xget-proxy ca init --force`。
+- **透明代理**：运行 `./xget-proxy --hosts` 或在桌面版启用透明模式，按提示授权修改 `/etc/hosts`。默认使用 `127.0.0.1:80/443`；端口须空闲。普通启动不需要用 `sudo`。同一 hosts 文件只允许一个实例接管；强制退出后，确认没有其他实例在使用透明模式，再运行 `./xget-proxy hosts clean` 清理残留条目，并在“系统设置 → 网络 → 当前服务 → 详细信息 → 代理”中检查是否残留指向本机的 PAC。
 - **从源码构建**：在 Apple Silicon Mac 上运行 `bash scripts/package-macos.sh`，产物位于 `target/release-macos`。实机验收应覆盖 Finder 首次启动、CA 安装/卸载、PAC 恢复及 hosts 清理，并在各授权提示取消一次，确认旧设置不被覆盖。
 
 ## Windows 快速开始
