@@ -35,6 +35,12 @@
 - `tests/gui_api.rs`, `tests/config_rollback.rs`, new `tests/macos_hosts.rs`: platform-independent controller and host behavior without system mutations.
 - `scripts/package-macos.sh`, `scripts/smoke-macos.sh`, `.github/workflows/ci-macos.yml`, `.github/workflows/release.yml`, `README.md`: bundle creation, CI, release, and usage.
 
+## Verification status
+
+- Implemented on `feat/macos-arm64`, with Windows regression coverage and macOS CI for native tests and package smoke checks.
+- Windows `cargo test --locked --all-targets`: 67 passed, 0 failed. Workflow YAML and Bash syntax validated locally.
+- The macOS target was type-checked from Windows with two native build scripts bypassed; that does not validate native linking or execution. Native CI and manual authorization, Finder, PAC, Keychain, and hosts checks remain pending.
+
 ---
 
 ### Task 1: Unprivileged macOS desktop and command plumbing
