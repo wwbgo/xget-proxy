@@ -96,21 +96,21 @@ pub enum CaCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Generate (if needed) and import Root CA into Windows Trusted Root store
+    /// Generate (if needed) and import Root CA into the OS trust store
     Install {
-        /// Install into LocalMachine\Root instead of CurrentUser\Root (requires Admin)
+        /// Use system-wide trust instead of user trust (requires administrator authorization)
         #[arg(long)]
         machine: bool,
     },
-    /// Remove Root CA from Windows Trusted Root store
+    /// Remove Root CA from the OS trust store
     Uninstall {
-        /// Remove from LocalMachine\Root instead of CurrentUser\Root (requires Admin)
+        /// Remove from system-wide trust (requires administrator authorization)
         #[arg(long)]
         machine: bool,
     },
-    /// Show Root CA path, SHA-256 fingerprint, and Windows trust store status
+    /// Show Root CA path, SHA-256 fingerprint, and OS trust store status
     Status,
-    /// Print ready-to-paste setup commands for Git, Node.js, Python, curl, and PowerShell
+    /// Print ready-to-paste setup commands for Git, Node.js, Python, curl, and your shell
     Env,
 }
 

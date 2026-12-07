@@ -15,6 +15,9 @@ use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
 use tracing::{debug, warn};
 
+#[cfg(any(target_os = "macos", test))]
+mod darwin;
+
 pub const CA_CERT_FILENAME: &str = "ca.crt";
 pub const CA_KEY_FILENAME: &str = "ca.key";
 pub const CA_COMMON_NAME: &str = "Xget Local Proxy Root CA";
@@ -111,7 +114,7 @@ impl CertAuthority {
         let key_path = Self::key_path_in(dir);
         fs::write(&cert_path, &ca_cert_pem)
             .with_context(|| format!("failed to write {}", cert_path.display()))?;
-        fs::write(&key_path, &ca_key_pem)
+        write_private_key(&key_path, &ca_key_pem)
             .with_context(|| format!("failed to write {}", key_path.display()))?;
 
         Ok(Self {
@@ -263,7 +266,22 @@ impl ResolvesServerCert for FallbackHostResolver {
     }
 }
 
+fn write_private_key(path: &Path, pem: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new().create(true).write(true).mode(0o600).open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.set_len(0)?;
+        file.write_all(pem.as_bytes())
+    }
+    #[cfg(not(unix))]
+    { fs::write(path, pem) }
+}
+
 fn silent_command(program: &str) -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -346,8 +364,51 @@ pub fn is_installed_in_windows_store(machine_store: bool) -> bool {
     }
 }
 
+pub fn trust_store_name(machine: bool) -> &'static str {
+    match (cfg!(windows), cfg!(target_os = "macos"), machine) {
+        (true, _, false) => "Windows CurrentUser Trusted Root store",
+        (true, _, true) => "Windows LocalMachine Trusted Root store",
+        (_, true, false) => "macOS login keychain (user trust)",
+        (_, true, true) => "macOS System keychain (admin trust)",
+        _ => "OS trust store (not supported)",
+    }
+}
+
+pub fn install_root_ca(cert_path: &Path, machine: bool) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    { darwin::install(cert_path, machine) }
+    #[cfg(not(target_os = "macos"))]
+    { install_windows_root_ca(cert_path, machine) }
+}
+
+pub fn uninstall_root_ca(cert_path: &Path, machine: bool) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    { darwin::uninstall(cert_path, machine) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = cert_path; uninstall_windows_root_ca(machine) }
+}
+
+pub fn is_root_ca_installed(cert_path: &Path, machine: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    { darwin::installed(cert_path, machine).unwrap_or(false) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = cert_path; is_installed_in_windows_store(machine) }
+}
+
 pub fn format_client_setup_hints(cert_path: &Path, proxy_addr: &str) -> String {
     let p = cert_path.display();
+    if !cfg!(windows) {
+        let cert = crate::shell_quote(&p.to_string());
+        let proxy = crate::shell_quote(&format!("http://{proxy_addr}"));
+        return format!(r#"CA certificate: {p}
+Use the OS trust store where your client supports it. Otherwise explicitly point the client at the local certificate:
+  curl --cacert {cert} --proxy {proxy} https://github.com/
+  git -c http.sslCAInfo={cert} -c http.proxy={proxy} ls-remote https://github.com/xixu-me/xget.git HEAD
+  export NODE_EXTRA_CA_CERTS={cert}
+  export HTTPS_PROXY={proxy} HTTP_PROXY={proxy} http_proxy={proxy}
+Or configure the system PAC at http://{proxy_addr}/proxy.pac
+"#);
+    }
     format!(
         r#"=== Third-party tool TLS & proxy hints ===
 CA Certificate: {p}

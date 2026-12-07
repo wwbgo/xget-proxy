@@ -92,11 +92,8 @@ fn handle_ca_command(cfg: &Config, action: CaCommand) -> Result<()> {
         }
         CaCommand::Install { machine } => {
             let ca = CertAuthority::load_or_create(&ca_dir)?;
-            let out = ca::install_windows_root_ca(&ca.cert_path(), machine)?;
-            println!(
-                "Installed Root CA into Windows {} Trusted Root store.",
-                if machine { "LocalMachine" } else { "CurrentUser" }
-            );
+            let out = ca::install_root_ca(&ca.cert_path(), machine)?;
+            println!("Installed Root CA into {}.", ca::trust_store_name(machine));
             if !out.trim().is_empty() {
                 println!("{}", out.trim());
             }
@@ -107,11 +104,8 @@ fn handle_ca_command(cfg: &Config, action: CaCommand) -> Result<()> {
             );
         }
         CaCommand::Uninstall { machine } => {
-            let out = ca::uninstall_windows_root_ca(machine)?;
-            println!(
-                "Removed Root CA from Windows {} Trusted Root store.",
-                if machine { "LocalMachine" } else { "CurrentUser" }
-            );
+            let out = ca::uninstall_root_ca(&CertAuthority::cert_path_in(&ca_dir), machine)?;
+            println!("Removed Root CA from {}.", ca::trust_store_name(machine));
             if !out.trim().is_empty() {
                 println!("{}", out.trim());
             }
@@ -124,22 +118,10 @@ fn handle_ca_command(cfg: &Config, action: CaCommand) -> Result<()> {
                 let ca = CertAuthority::load(&ca_dir)?;
                 println!("  Cert file:         {} (exists)", cert_path.display());
                 println!("  SHA-256:           {}", ca.sha256_fingerprint());
-                println!(
-                    "  Win CurrentUser:   {}",
-                    if ca::is_installed_in_windows_store(false) {
-                        "INSTALLED"
-                    } else {
-                        "not installed"
-                    }
-                );
-                println!(
-                    "  Win LocalMachine:  {}",
-                    if ca::is_installed_in_windows_store(true) {
-                        "INSTALLED"
-                    } else {
-                        "not installed"
-                    }
-                );
+                for machine in [false, true] {
+                    println!("  {}: {}", ca::trust_store_name(machine),
+                        if ca::is_root_ca_installed(&cert_path, machine) { "INSTALLED" } else { "not installed" });
+                }
             } else {
                 println!("  Status: not initialized (run `xget-proxy ca install`)");
             }
@@ -291,13 +273,13 @@ async fn run_server(
 
     let ca_dir = cfg.ca_dir();
     let ca = Arc::new(CertAuthority::load_or_create(&ca_dir)?);
-    if cfg!(windows)
-        && !ca::is_installed_in_windows_store(false)
-        && !ca::is_installed_in_windows_store(true)
+    if cfg!(any(windows, target_os = "macos"))
+        && !ca::is_root_ca_installed(&ca.cert_path(), false)
+        && !ca::is_root_ca_installed(&ca.cert_path(), true)
     {
         warn!(
             cert = %ca.cert_path().display(),
-            "Local Root CA is not yet installed in Windows Trusted Root store. Run `xget-proxy ca install` so curl/git/browsers trust HTTPS seamlessly."
+            "Local Root CA is not trusted by the OS. Run `xget-proxy ca install` before using the HTTPS proxy."
         );
     }
 

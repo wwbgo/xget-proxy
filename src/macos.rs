@@ -27,6 +27,25 @@ fn authorize(script: &str, args: &[&str]) -> Result<String> {
     checked_output("macOS administrator operation", output)
 }
 
+pub(crate) fn change_system_ca(pem: &str, removal: Option<(&str, bool)>) -> Result<String> {
+    let script = r#"set -eu
+umask 077
+cert=$(/usr/bin/mktemp /private/var/tmp/xget-ca.XXXXXXXX)
+trap '/bin/rm -f "$cert"' EXIT
+printf '%s' "$1" > "$cert"
+if [ -z "$2" ]; then
+    /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$cert"
+else
+    if [ "$3" = yes ]; then
+        /usr/bin/security remove-trusted-cert -d "$cert"
+    fi
+    /usr/bin/security delete-certificate -Z "$2" /Library/Keychains/System.keychain
+fi
+"#;
+    let (hash, trusted) = removal.unwrap_or(("", false));
+    authorize(script, &[pem, hash, if trusted { "yes" } else { "no" }])
+}
+
 pub(crate) enum PacOperation<'a> {
     Url(&'a str),
     Enabled(bool),

@@ -675,7 +675,7 @@ function updateLiveUI(s) {
   caBadge.className = 'pill ' + (caInstalled ? 'running' : 'error');
   caBadge.textContent = caInstalled ? '✓ 已受信任' : '未安装';
   document.getElementById('btnCaInstall').textContent = caInstalled ? '重新安装' : '安装证书';
-  document.getElementById('btnCaUninstall').style.display = caInstalled ? 'inline-flex' : 'none';
+  document.getElementById('btnCaUninstall').style.display = s.ca_installed_user ? 'inline-flex' : 'none';
 
   // Commands & Info
   document.getElementById('proxyEnvBtn').textContent = s.windows ? 'PowerShell 代理变量' : '终端代理变量';

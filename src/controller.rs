@@ -235,8 +235,8 @@ impl ProxyController {
             }
         });
 
-        let ca_user = ca::is_installed_in_windows_store(false);
-        let ca_machine = ca::is_installed_in_windows_store(true);
+        let ca_user = ca::is_root_ca_installed(&ca.cert_path(), false);
+        let ca_machine = ca::is_root_ca_installed(&ca.cert_path(), true);
 
         let (change_tx, _) = watch::channel(0u64);
 
@@ -645,20 +645,20 @@ impl ProxyController {
     }
 
     pub fn install_ca(&self, machine: bool) -> Result<String> {
-        let out = ca::install_windows_root_ca(&self.ca.cert_path(), machine)?;
+        let out = ca::install_root_ca(&self.ca.cert_path(), machine)?;
         self.refresh_ca_status();
         Ok(out)
     }
 
     pub fn uninstall_ca(&self, machine: bool) -> Result<String> {
-        let out = ca::uninstall_windows_root_ca(machine)?;
+        let out = ca::uninstall_root_ca(&self.ca.cert_path(), machine)?;
         self.refresh_ca_status();
         Ok(out)
     }
 
     pub fn refresh_ca_status(&self) {
-        let user = ca::is_installed_in_windows_store(false);
-        let machine = ca::is_installed_in_windows_store(true);
+        let user = ca::is_root_ca_installed(&self.ca.cert_path(), false);
+        let machine = ca::is_root_ca_installed(&self.ca.cert_path(), true);
         {
             let mut m = self.meta.write().unwrap();
             m.ca_installed_user = user;

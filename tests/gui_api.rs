@@ -662,6 +662,11 @@ fn tls_setup_hints_preserve_certificate_revocation_checks() {
         assert!(!surface.contains("schannelCheckRevoke false"));
         assert!(!surface.contains("ssl-no-revoke"));
     }
-    assert!(hints.contains("--ssl-revoke-best-effort"));
+    if cfg!(windows) {
+        assert!(hints.contains("--ssl-revoke-best-effort"));
+    } else {
+        assert!(hints.contains("export HTTPS_PROXY="));
+        assert!(!hints.contains("schannel"));
+    }
     assert!(readme.contains("--ssl-revoke-best-effort"));
 }
