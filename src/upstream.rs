@@ -368,6 +368,7 @@ impl UpstreamEngine {
                         || status == StatusCode::BAD_GATEWAY
                         || status == StatusCode::SERVICE_UNAVAILABLE
                         || status == StatusCode::GATEWAY_TIMEOUT
+            || status == StatusCode::REQUEST_TIMEOUT
                     {
                         if status == StatusCode::TOO_MANY_REQUESTS {
                             self.stats.rate_limited_429.fetch_add(1, Ordering::Relaxed);
@@ -633,7 +634,14 @@ fn public_request_header(name: &str) -> bool {
             | "transfer-encoding"
             | "te"
             | "trailer"
-            | "upgrade"
+            | "sec-fetch-mode"
+            | "sec-fetch-site"
+            | "sec-fetch-dest"
+            | "sec-fetch-user"
+            | "sec-ch-ua"
+            | "sec-ch-ua-mobile"
+            | "sec-ch-ua-platform"
+            | "referer"
     )
 }
 
@@ -773,7 +781,8 @@ fn filter_request_headers(src: &HeaderMap, default_ua: &str) -> HeaderMap {
 
     for (name, val) in src {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "host" || skip.contains(&lower) {
+        if lower == "host" || skip.contains(&lower)
+            || matches!(lower.as_str(), "referer" | "sec-fetch-mode" | "sec-fetch-site" | "sec-fetch-dest" | "sec-fetch-user" | "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform") {
             continue;
         }
         if lower == "user-agent" {

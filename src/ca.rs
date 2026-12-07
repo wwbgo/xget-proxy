@@ -434,7 +434,11 @@ Use the OS trust store where your client supports it. Otherwise explicitly point
   curl --cacert {cert} --proxy {proxy} https://github.com/
   git -c http.sslCAInfo={cert} -c http.proxy={proxy} ls-remote https://github.com/xixu-me/xget.git HEAD
   export NODE_EXTRA_CA_CERTS={cert}
-  export HTTPS_PROXY={proxy} HTTP_PROXY={proxy} http_proxy={proxy}
+  export SSL_CERT_FILE={cert}
+  export REQUESTS_CA_BUNDLE={cert}
+  export PIP_CERT={cert}
+  export CURL_CA_BUNDLE={cert}
+  export UV_NATIVE_TLS=true
 Or configure the system PAC at http://{proxy_addr}/proxy.pac
 "#);
     }

@@ -43,8 +43,14 @@ for bin in "$cli" "$gui"; do
 done
 [[ $("$cli" --version) == "xget-proxy $version" ]]
 [[ $("$gui" --version) == "xget-proxy-gui $version" ]]
-plutil -lint "$app/Contents/Info.plist"
-[[ $(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist") == xget-proxy-gui ]]
+plist="$app/Contents/Info.plist"
+plutil -lint "$plist"
+[[ $(plutil -extract CFBundleExecutable raw -o - "$plist") == xget-proxy-gui ]]
+[[ $(plutil -extract CFBundleIconFile raw -o - "$plist") == xget-proxy.icns ]]
+icon="$app/Contents/Resources/xget-proxy.icns"
+[[ -s "$icon" ]]
+sips -s format png "$icon" --out "$scratch/app-icon.png" > /dev/null
+[[ -s "$scratch/app-icon.png" ]]
 codesign --verify --strict "$app"
 
 # Verify two real listeners without authorizing or modifying /etc/hosts.

@@ -1,5 +1,6 @@
 use crate::ca::CertAuthority;
 use crate::config::ForwardProxyConfig;
+use crate::history::tls_handshake_error;
 use crate::router::Router;
 use crate::upstream::{full_body, text_response, BoxBody, UpstreamEngine};
 use anyhow::{anyhow, Context, Result};
@@ -363,10 +364,11 @@ async fn serve_mitm_tunnel(
     let tls_stream = acceptor
         .accept(TokioIo::new(upgraded))
         .await
-        .inspect_err(|_| {
+        .map_err(|e| {
             state.engine.history.record_connection(
-                "TLS", &fallback_host, "tls", started, Some("TLS 握手失败"),
+                "TLS", &fallback_host, "tls", started, Some(tls_handshake_error(&e)),
             );
+            e
         })
         .context("TLS handshake failed")?;
 

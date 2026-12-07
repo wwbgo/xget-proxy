@@ -19,6 +19,7 @@ use xget_proxy::upstream::UpstreamEngine;
 struct Harness {
     proxy: String,
     hits: Arc<AtomicUsize>,
+    history: Arc<xget_proxy::history::HistoryStore>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -50,6 +51,8 @@ impl Harness {
                                 hits.fetch_add(1, Ordering::SeqCst);
                                 let path = req.uri().to_string();
                                 let protocol = req.headers().get("git-protocol").cloned();
+                                let browser_metadata_leaked = ["sec-fetch-mode", "sec-ch-ua", "referer"]
+                                    .iter().any(|name| req.headers().contains_key(*name));
                                 let body = req.into_body().collect().await.unwrap().to_bytes();
                                 let mut response = Response::builder()
                                     .status(node_status)
@@ -60,7 +63,8 @@ impl Harness {
                                     .header("proxy-authenticate", "Basic realm=synthetic")
                                     .header("authentication-info", "nextnonce=synthetic")
                                     .header("proxy-authentication-info", "nextnonce=synthetic")
-                                    .header("clear-site-data", "\"cookies\"");
+                                    .header("clear-site-data", "\"cookies\"")
+                                    .header("x-test-browser-metadata", if browser_metadata_leaked { "leaked" } else { "absent" });
                                 if let Some(protocol) = protocol {
                                     response = response.header("git-protocol", protocol);
                                 }
@@ -97,6 +101,7 @@ impl Harness {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = format!("http://{}", listener.local_addr().unwrap());
         let direct_base = engine.node_urls()[0].clone();
+        let history = engine.history.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -126,7 +131,7 @@ impl Harness {
                 });
             }
         }));
-        Self { proxy, hits, tasks }
+        Self { proxy, hits, history, tasks }
     }
 
     fn client(&self) -> reqwest::Client {
@@ -137,6 +142,32 @@ impl Harness {
             .build()
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn anonymous_release_download_strips_browser_metadata_before_dispatch() {
+    let harness = Harness::start(StatusCode::OK).await;
+    let response = harness.client().get(format!("{}/org/repo/releases/download/v1/App.dmg", harness.proxy))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-ch-ua", "synthetic-browser")
+        .header("referer", "https://example.test/?token=fixture")
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-test-browser-metadata"], "absent");
+    assert_eq!(harness.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn policy_log_explains_the_block_without_recording_credentials() {
+    let harness = Harness::start(StatusCode::OK).await;
+    let response = harness.client().get(format!("{}/org/repo/releases/download/v1/App.dmg", harness.proxy))
+        .header("cookie", "synthetic-private-value")
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let history = serde_json::to_string(&harness.history.snapshot()).unwrap();
+    assert!(history.contains("凭据请求头"), "{history}");
+    assert!(!history.contains("synthetic-private-value"));
+    assert_eq!(harness.hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

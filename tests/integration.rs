@@ -17,9 +17,9 @@ use xget_proxy::router::Router;
 use xget_proxy::stats::ProxyStats;
 use xget_proxy::upstream::UpstreamEngine;
 
-/// Start a mock Xget upstream HTTP server that returns 429 on first N calls,
-/// then echoes the received path & query and optional Location header.
-async fn start_mock_xget(fail_429_count: usize, tag: &'static str) -> (String, Arc<AtomicUsize>) {
+/// Start a mock Xget upstream HTTP server that returns a configured status on its
+/// first call, then echoes the received path, query, and body.
+async fn start_mock_xget(first_status: Option<StatusCode>, tag: &'static str) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -42,12 +42,12 @@ async fn start_mock_xget(fail_429_count: usize, tag: &'static str) -> (String, A
                             .path_and_query()
                             .map(|v| v.as_str().to_string())
                             .unwrap_or_default();
-                        if n < fail_429_count {
+                        if let Some(status) = first_status.filter(|_| n == 0) {
                             return Ok::<_, std::convert::Infallible>(
                                 Response::builder()
-                                    .status(StatusCode::TOO_MANY_REQUESTS)
+                                    .status(status)
                                     .header("retry-after", "1")
-                                    .body(Full::new(Bytes::from("rate limited")))
+                                    .body(Full::new(Bytes::from("upstream retry fixture")))
                                     .unwrap(),
                             );
                         }
@@ -87,12 +87,43 @@ async fn start_mock_xget(fail_429_count: usize, tag: &'static str) -> (String, A
 }
 
 #[tokio::test]
+async fn anonymous_git_discovery_fails_over_on_http_408() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (timing_out, first_hits) = start_mock_xget(Some(StatusCode::REQUEST_TIMEOUT), "first").await;
+    let (healthy, second_hits) = start_mock_xget(None, "second").await;
+    let dir = std::env::temp_dir().join(format!("xget-408-{:032x}", rand::random::<u128>()));
+    let ca = Arc::new(CertAuthority::generate_and_save(&dir).unwrap());
+    let cfg = XgetConfig {
+        nodes: vec![timing_out, healthy], min_interval_ms: 0, max_retries: 1,
+        ..XgetConfig::default()
+    };
+    let router = Arc::new(Router::from_config(&RoutingConfig::default(), &cfg.nodes));
+    let stats = Arc::new(ProxyStats::default());
+    let engine = Arc::new(UpstreamEngine::new(cfg, router, stats.clone()).unwrap());
+    let forward = ForwardProxyConfig { listen_addr: "127.0.0.1:0".into(), ..Default::default() };
+    let (listener, state) = bind_forward_proxy(forward, engine, ca).await.unwrap();
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", state.bound_addr)).unwrap())
+        .timeout(std::time::Duration::from_secs(5)).build().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let proxy = tokio::spawn(serve_forward_proxy(listener, state, rx));
+    let response = client.get("http://github.com/org/repo.git/info/refs?service=git-upload-pack").send().await.unwrap();
+    tx.send(true).unwrap();
+    proxy.await.unwrap().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.retries_total.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn mode_a_mitm_failover_429_and_mode_b_sni_transparent() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Node 1 returns 429 on first request; Node 2 succeeds immediately (tests failover + retry!)
-    let (node1, hits1) = start_mock_xget(1, "node1").await;
-    let (node2, hits2) = start_mock_xget(0, "node2").await;
+    let (node1, hits1) = start_mock_xget(Some(StatusCode::TOO_MANY_REQUESTS), "node1").await;
+    let (node2, hits2) = start_mock_xget(None, "node2").await;
 
     let temp_ca_dir = std::env::temp_dir().join(format!(
         "xget_proxy_e2e_ca_{}",

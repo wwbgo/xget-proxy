@@ -213,7 +213,7 @@ async fn forward_tls_handshake_failure_is_visible_without_http_status() {
     assert_eq!(event["host"], "github.com");
     assert_eq!(event["route"], "tls");
     assert_eq!(event.get("status"), Some(&serde_json::Value::Null));
-    assert!(event["error"].is_string());
+    assert_eq!(event["error"], "客户端不信任代理 Root CA");
     tx.send(true).unwrap();
     join_server(task).await;
 }
@@ -229,7 +229,21 @@ async fn transparent_tls_handshake_failure_is_visible_without_http_status() {
     assert_eq!(event["host"], "github.com");
     assert_eq!(event["route"], "tls");
     assert_eq!(event.get("status"), Some(&serde_json::Value::Null));
-    assert!(event["error"].is_string());
+    assert_eq!(event["error"], "客户端不信任代理 Root CA");
+    tx.send(true).unwrap();
+    join_server(task).await;
+}
+
+#[tokio::test]
+async fn tls_eof_is_reported_as_a_closed_connection() {
+    let fixture = Fixture::new();
+    let (tx, rx) = watch::channel(false);
+    let (addr, _, task) = fixture.transparent(rx).await;
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.shutdown().await.unwrap();
+    let event = first_history_event(&fixture).await;
+    assert_eq!(event["route"], "tls");
+    assert_eq!(event["error"], "客户端在 TLS 握手完成前关闭连接");
     tx.send(true).unwrap();
     join_server(task).await;
 }

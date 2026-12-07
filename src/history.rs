@@ -53,7 +53,11 @@ impl HistoryStore {
             status: Some(status.as_u16()),
             route: route.to_owned(),
             duration_ms: started.elapsed().as_millis() as u64,
-            error: status.is_server_error().then(|| format!("HTTP {}", status.as_u16())),
+            error: if route == "blocked" {
+                Some("因凭据请求头或敏感 URL 被本地策略拦截".to_string())
+            } else {
+                status.is_server_error().then(|| format!("HTTP {}", status.as_u16()))
+            },
         });
     }
 
@@ -99,6 +103,17 @@ impl HistoryStore {
 
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
+    }
+}
+
+pub(crate) fn tls_handshake_error(error: &dyn std::fmt::Display) -> &'static str {
+    let text = error.to_string().to_ascii_lowercase();
+    if text.contains("unknownissuer") || text.contains("unknown ca") || text.contains("unknownca") || text.contains("certificate") || text.contains("alertreceived(unknownca)") || text.contains("received fatal alert: unknownca") {
+        "客户端不信任代理 Root CA"
+    } else if text.contains("unexpected eof") || text.contains("unexpected end") || text.contains("handshake eof") || text.contains("connection reset") || text.contains("kind(unexpectedeof)") {
+        "客户端在 TLS 握手完成前关闭连接"
+    } else {
+        "TLS 握手失败"
     }
 }
 

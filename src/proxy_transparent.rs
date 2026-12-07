@@ -1,5 +1,6 @@
 use crate::ca::CertAuthority;
 use crate::config::TransparentConfig;
+use crate::history::tls_handshake_error;
 use crate::proxy_http::{extract_request_host, ScopedExecutor};
 use crate::upstream::{text_response, UpstreamEngine};
 use anyhow::{anyhow, Context, Result};
@@ -188,7 +189,7 @@ async fn serve_https_loop(
                             debug!(peer = %peer, error = %e, "Mode B TLS handshake failed");
                             let host = sni.unwrap_or_else(|| local_addr.to_string());
                             engine.history.record_connection(
-                                "TLS", &host, "tls", started, Some("TLS 握手失败"),
+                                "TLS", &host, "tls", started, Some(tls_handshake_error(&e)),
                             );
                             return;
                         }

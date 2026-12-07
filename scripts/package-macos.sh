@@ -25,9 +25,10 @@ desktop="$staging/desktop"
 cli="$staging/$name-cli"
 artifacts="$staging/artifacts"
 bundle="$desktop/xget-proxy.app"
-mkdir -p "$bundle/Contents/MacOS" "$cli" "$artifacts"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$cli" "$artifacts"
 install -m 755 "$binaries/xget-proxy" "$cli/xget-proxy"
 install -m 755 "$binaries/xget-proxy-gui" "$bundle/Contents/MacOS/xget-proxy-gui"
+install -m 644 assets/xget-proxy.icns "$bundle/Contents/Resources/xget-proxy.icns"
 cp README.md xget-proxy.example.toml "$cli/"
 cat > "$bundle/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -37,6 +38,7 @@ cat > "$bundle/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>xget-proxy-gui</string>
   <key>CFBundleIdentifier</key><string>io.github.wwbgo.xget-proxy</string>
   <key>CFBundleName</key><string>xget-proxy</string>
+  <key>CFBundleIconFile</key><string>xget-proxy.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version%%[-+]*}</string>
   <key>CFBundleVersion</key><string>${version%%[-+]*}</string>
