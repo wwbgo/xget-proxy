@@ -13,11 +13,14 @@ use tao::window::{Icon as WindowIcon, Window, WindowBuilder};
 use tokio::sync::watch;
 use tracing::{error, info};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon as TrayIconData, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon as TrayIconData, TrayIconBuilder};
+#[cfg(not(target_os = "macos"))]
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use wry::{WebContext, WebViewBuilder};
 
 #[derive(Debug, Clone)]
 enum UserEvent {
+    #[cfg(not(target_os = "macos"))]
     TrayClick,
     MenuAction(MenuId),
     RefreshTray,
@@ -163,6 +166,7 @@ pub fn run_desktop_app(
     let el_proxy = event_loop.create_proxy();
 
     // Forward tray clicks and menu actions into tao event loop
+    #[cfg(not(target_os = "macos"))]
     {
         let proxy = el_proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -213,12 +217,24 @@ pub fn run_desktop_app(
     let mi_status = MenuItem::new("状态: 初始化中...", false, None);
     let mi_toggle = MenuItem::new("停止代理", true, None);
     let mi_restart = MenuItem::new("重启代理", true, None);
-    let mi_sysproxy = CheckMenuItem::new("Windows 系统代理 (PAC)", true, false, None);
-    let mi_copy_env = MenuItem::new("复制 PowerShell 代理命令", true, None);
+    let mi_sysproxy = CheckMenuItem::new("系统代理 (PAC)", true, false, None);
+    let mi_copy_env = MenuItem::new(if cfg!(windows) { "复制 PowerShell 代理命令" } else { "复制终端代理命令" }, true, None);
     let mi_install_ca = MenuItem::new("一键安装 Root CA 证书", true, None);
     let mi_open_cfg = MenuItem::new("打开配置文件", true, None);
     let mi_open_dir = MenuItem::new("打开数据目录", true, None);
     let mi_quit = MenuItem::new("退出 xget-proxy", true, None);
+
+    #[cfg(target_os = "macos")]
+    let (app_menu, app_quit_id) = {
+        use tray_icon::menu::{accelerator::{Accelerator, Code, Modifiers}, Submenu};
+        let app_menu = Menu::new();
+        let submenu = Submenu::new("xget-proxy", true);
+        let quit = MenuItem::new("退出 xget-proxy", true,
+            Some(Accelerator::new(Some(Modifiers::SUPER), Code::KeyQ)));
+        submenu.append(&quit)?;
+        app_menu.append(&submenu)?;
+        (app_menu, quit.id().clone())
+    };
 
     let tray_menu = Menu::new();
     let _ = tray_menu.append_items(&[
@@ -267,8 +283,7 @@ pub fn run_desktop_app(
         .build(&event_loop)
         .map_err(|e| anyhow!("failed to create desktop window: {}", e))?;
 
-    // Keep WebView2 user data under %LOCALAPPDATA%\xget-proxy\webview2 instead of next to .exe
-    let webview_dir = Config::default_data_dir().join("webview2");
+    let webview_dir = Config::default_data_dir().join(if cfg!(windows) { "webview2" } else { "webview" });
     let _ = std::fs::create_dir_all(&webview_dir);
     let mut web_context = WebContext::new(Some(webview_dir));
     let initialization_script = ui_handle.initialization_script();
@@ -278,7 +293,7 @@ pub fn run_desktop_app(
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_url(&ui_url)
         .build(&window)
-        .map_err(|e| anyhow!("failed to initialize WebView2 window: {}", e))?;
+        .map_err(|e| anyhow!("failed to initialize desktop webview: {}", e))?;
 
     // Keep track of menu IDs
     let id_show = mi_show.id().clone();
@@ -295,6 +310,10 @@ pub fn run_desktop_app(
         *control_flow = ControlFlow::Wait;
 
         match event {
+            #[cfg(target_os = "macos")]
+            Event::NewEvents(tao::event::StartCause::Init) => app_menu.init_for_nsapp(),
+            #[cfg(target_os = "macos")]
+            Event::Reopen { has_visible_windows: false } => show_and_focus(&window),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -302,6 +321,7 @@ pub fn run_desktop_app(
                 // Hide to bottom-right system tray instead of exiting
                 window.set_visible(false);
             }
+            #[cfg(not(target_os = "macos"))]
             Event::UserEvent(UserEvent::TrayClick) => {
                 if window.is_visible() && !window.is_minimized() {
                     window.set_visible(false);
@@ -333,6 +353,9 @@ pub fn run_desktop_app(
                 }
             }
             Event::UserEvent(UserEvent::MenuAction(id)) => {
+                let quit = id == id_quit;
+                #[cfg(target_os = "macos")]
+                let quit = quit || id == app_quit_id;
                 if id == id_show {
                     if window.is_visible() && !window.is_minimized() {
                         window.set_visible(false);
@@ -384,7 +407,7 @@ pub fn run_desktop_app(
                     let dir = Config::default_data_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = sysproxy::open_in_shell(&dir);
-                } else if id == id_quit {
+                } else if quit {
                     match rt.block_on(controller.shutdown_all()) {
                         Ok(()) => {
                             tray_icon.take();

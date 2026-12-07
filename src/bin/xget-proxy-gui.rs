@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
-use xget_proxy::{config::Config, elevation, gui};
+use xget_proxy::{config::Config, gui};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,11 +24,12 @@ struct GuiCli {
 
 fn main() -> Result<()> {
     let args = GuiCli::parse();
-    match elevation::relaunch_elevated(std::env::args_os().skip(1)) {
+    #[cfg(windows)]
+    match xget_proxy::elevation::relaunch_elevated(std::env::args_os().skip(1)) {
         Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(error) => {
-            elevation::show_elevation_error(&format!("{error:#}"));
+            xget_proxy::elevation::show_elevation_error(&format!("{error:#}"));
             return Err(error);
         }
     }

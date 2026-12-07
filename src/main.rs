@@ -1,4 +1,4 @@
-use xget_proxy::{ca, cli, config, elevation, gui, hosts, proxy_http, proxy_transparent, router, stats, upstream};
+use xget_proxy::{ca, cli, config, gui, hosts, proxy_http, proxy_transparent, router, stats, upstream};
 
 use anyhow::{anyhow, Context, Result};
 use ca::CertAuthority;
@@ -20,7 +20,9 @@ fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();
+    #[cfg(windows)]
     if matches!(cli.command, Some(Command::Gui { .. })) {
+        use xget_proxy::elevation;
         match elevation::relaunch_elevated(std::env::args_os().skip(1)) {
             Ok(true) => return Ok(()),
             Ok(false) => {}

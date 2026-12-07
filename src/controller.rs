@@ -1,3 +1,40 @@
+fn client_proxy_env(addr: &str, windows: bool) -> String {
+    if windows {
+        format!("$env:HTTPS_PROXY=\"http://{addr}\"; $env:HTTP_PROXY=\"http://{addr}\"")
+    } else {
+        let url = crate::shell_quote(&format!("http://{addr}"));
+        format!("export HTTPS_PROXY={url} HTTP_PROXY={url} http_proxy={url}")
+    }
+}
+
+fn client_git_command(addr: &str, windows: bool) -> String {
+    let (backend, url) = if windows {
+        ("-c http.sslBackend=schannel ", format!("http://{addr}"))
+    } else {
+        ("", crate::shell_quote(&format!("http://{addr}")))
+    };
+    format!("git {backend}-c http.proxy={url} ls-remote https://github.com/xixu-me/xget.git HEAD")
+}
+
+#[cfg(test)]
+mod platform_command_tests {
+    use super::*;
+
+    #[test]
+    fn mac_commands_use_posix_shell_and_native_git_trust() {
+        let addr = "127.0.0.1:17890";
+        assert_eq!(client_proxy_env(addr, false), "export HTTPS_PROXY='http://127.0.0.1:17890' HTTP_PROXY='http://127.0.0.1:17890' http_proxy='http://127.0.0.1:17890'");
+        assert!(!client_git_command(addr, false).contains("schannel"));
+        assert!(client_git_command(addr, true).contains("http.sslBackend=schannel"));
+        assert!(client_proxy_env(addr, true).starts_with("$env:HTTPS_PROXY="));
+    }
+
+    #[test]
+    fn shell_data_quotes_apostrophes_and_keeps_other_characters_literal() {
+        assert_eq!(crate::shell_quote("office's $PAC\nnext"), "'office'\\''s $PAC\nnext'");
+    }
+}
+
 use crate::ca::{self, CertAuthority};
 use crate::config::Config;
 use crate::hosts::{default_hosts_path, HostsGuard};
@@ -65,6 +102,7 @@ pub struct ControllerSnapshot {
     pub sysproxy_pac_managed: bool,
     pub platforms: Vec<PlatformInfo>,
     pub active_hosts: Vec<String>,
+    pub windows: bool,
     pub ps_env_cmd: String,
     pub cmd_env_cmd: String,
     pub git_proxy_cmd: String,
@@ -691,10 +729,7 @@ impl ProxyController {
     }
 
     pub fn ps_env_command(&self) -> String {
-        let addr = self.effective_listen_addr();
-        format!(
-            "$env:HTTPS_PROXY=\"http://{addr}\"; $env:HTTP_PROXY=\"http://{addr}\""
-        )
+        client_proxy_env(&self.effective_listen_addr(), cfg!(windows))
     }
 
     pub fn snapshot(&self) -> ControllerSnapshot {
@@ -746,15 +781,14 @@ impl ProxyController {
             sysproxy_pac_managed,
             platforms,
             active_hosts: router.active_hosts(),
-            ps_env_cmd: format!(
-                "$env:HTTPS_PROXY=\"http://{effective_addr}\"; $env:HTTP_PROXY=\"http://{effective_addr}\""
-            ),
-            cmd_env_cmd: format!(
-                "set HTTPS_PROXY=http://{effective_addr} && set HTTP_PROXY=http://{effective_addr}"
-            ),
-            git_proxy_cmd: format!(
-                "git -c http.sslBackend=schannel -c http.proxy=http://{effective_addr} ls-remote https://github.com/xixu-me/xget.git HEAD"
-            ),
+            windows: cfg!(windows),
+            ps_env_cmd: client_proxy_env(&effective_addr, cfg!(windows)),
+            cmd_env_cmd: if cfg!(windows) {
+                format!("set HTTPS_PROXY=http://{effective_addr} && set HTTP_PROXY=http://{effective_addr}")
+            } else {
+                String::new()
+            },
+            git_proxy_cmd: client_git_command(&effective_addr, cfg!(windows)),
             pac_url: format!("http://{effective_addr}/proxy.pac"),
             history: self.history.snapshot(),
             last_proxy_enabled: cfg.last_proxy_enabled,

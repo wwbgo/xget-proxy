@@ -58,7 +58,7 @@ pub struct RunOpts {
 pub enum Command {
     /// Run the proxy server (default when no subcommand is given)
     Run(RunOpts),
-    /// Launch the desktop configuration window and bottom-right system tray icon
+    /// Launch the desktop configuration window and system tray / menu bar icon
     Gui {
         /// Start minimized directly into the system tray
         #[arg(long)]

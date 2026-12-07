@@ -146,10 +146,21 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
     {
         win::copy_to_clipboard(text)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/usr/bin/pbcopy").stdin(Stdio::piped()).spawn()?;
+        let write = child.stdin.take().unwrap().write_all(text.as_bytes());
+        let status = child.wait()?;
+        write?;
+        anyhow::ensure!(status.success(), "pbcopy failed: {status}");
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = text;
-        Err(anyhow!("clipboard helper is only implemented on Windows"))
+        Err(anyhow!("clipboard helper is unavailable on this OS"))
     }
 }
 
@@ -163,10 +174,15 @@ pub fn open_in_shell(path: &Path) -> Result<()> {
             .map_err(|e| anyhow!("failed to open {}: {e}", path.display()))?;
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open").arg(std::path::absolute(path)?).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = path;
-        Err(anyhow!("open_in_shell is only implemented on Windows"))
+        Err(anyhow!("open_in_shell is unavailable on this OS"))
     }
 }
 

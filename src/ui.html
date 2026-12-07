@@ -336,7 +336,7 @@
           <div class="quick-title">系统代理</div>
           <div id="pacDesc" class="quick-desc">仅加速勾选的平台，其他网站直连不受影响</div>
         </div>
-        <label class="switch" title="开关 Windows 系统 PAC 代理">
+        <label class="switch" title="开关系统 PAC 代理">
           <input id="chkSysProxy" type="checkbox" role="switch" aria-label="系统代理" disabled onchange="toggleSysProxy(this.checked)" />
           <span class="slider"></span>
         </label>
@@ -463,8 +463,8 @@
   <div class="copy-bar">
     <span class="label">快捷操作</span>
     <div class="copy-btns">
-      <button class="sm" onclick="copyCmd('ps')">PowerShell 代理变量</button>
-      <button class="sm" onclick="copyCmd('cmd')">CMD 代理变量</button>
+      <button id="proxyEnvBtn" class="sm" onclick="copyCmd('ps')">终端代理变量</button>
+      <button id="cmdEnvBtn" class="sm" onclick="copyCmd('cmd')" hidden>CMD 代理变量</button>
       <button class="sm" onclick="copyCmd('git')">Git 单次验证</button>
       <button class="sm" onclick="copyCmd('pac')">PAC 地址</button>
       <button class="sm" onclick="openPath('config')">打开配置文件</button>
@@ -484,19 +484,19 @@
 
       <div class="quick-title">常用客户端配置命令</div>
       <div class="cmd-header">
-        <span class="hint">PowerShell 临时加速当前终端</span>
+        <span class="hint">临时加速当前终端</span>
         <button class="sm" onclick="copyCmd('ps')">复制</button>
       </div>
       <pre id="cmdPs" class="cmd-box"></pre>
 
       <div class="cmd-header">
-        <span class="hint">Git 单次验证（使用 Windows 证书库，须先安装 Root CA）</span>
+        <span class="hint">Git 单次验证（须先安装 Root CA）</span>
         <button class="sm" onclick="copyCmd('git_full')">复制</button>
       </div>
       <pre id="cmdGit" class="cmd-box"></pre>
 
       <div class="cmd-header">
-        <span class="hint">Node.js / Python (pip) 信任本地 Root CA 环境变量 (PowerShell)</span>
+        <span class="hint">Node.js / Python (pip) 信任本地 Root CA 环境变量</span>
         <button class="sm" onclick="copyCmd('ca_env')">复制</button>
       </div>
       <pre id="cmdCaEnv" class="cmd-box"></pre>
@@ -678,10 +678,14 @@ function updateLiveUI(s) {
   document.getElementById('btnCaUninstall').style.display = caInstalled ? 'inline-flex' : 'none';
 
   // Commands & Info
+  document.getElementById('proxyEnvBtn').textContent = s.windows ? 'PowerShell 代理变量' : '终端代理变量';
+  document.getElementById('cmdEnvBtn').hidden = !s.windows;
   document.getElementById('cmdPs').textContent = s.ps_env_cmd;
   document.getElementById('cmdGit').textContent = s.git_proxy_cmd;
-  document.getElementById('cmdCaEnv').textContent =
-    `$env:NODE_EXTRA_CA_CERTS="${s.ca_cert_path}"\n$env:SSL_CERT_FILE="${s.ca_cert_path}"\n$env:REQUESTS_CA_BUNDLE="${s.ca_cert_path}"`;
+  const caPath = s.windows ? "'" + s.ca_cert_path.replaceAll("'", "''") + "'"
+    : "'" + s.ca_cert_path.replaceAll("'", "'\\''") + "'";
+  document.getElementById('cmdCaEnv').textContent = ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE']
+    .map(key => (s.windows ? '$env:' : 'export ') + key + '=' + caPath).join('\n');
   document.getElementById('infoCfgPath').textContent = s.config_path;
   document.getElementById('infoCaPath').textContent = s.ca_cert_path;
 
