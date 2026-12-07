@@ -132,23 +132,24 @@ impl ReservedSockets {
     async fn reserve(cfg: &Config, in_use: BoundAddresses) -> Result<Self> {
         let (_, endpoints) = listener_addresses(cfg)?;
         let mut result = Self::default();
-        for endpoint in endpoints.into_iter().flatten() {
+        for (index, endpoint) in endpoints.into_iter().enumerate() {
+            let Some(endpoint) = endpoint else { continue };
             if endpoint.port() != 0 && [in_use.forward, in_use.tls, in_use.http].contains(&Some(endpoint)) {
                 continue;
             }
-            let socket = tokio::net::TcpListener::bind(endpoint).await
+            let socket = if index == 0 { tokio::net::TcpListener::bind(endpoint).await }
+                else { proxy_transparent::bind_mode_b(endpoint).await }
                 .with_context(|| format!("无法绑定监听地址 {endpoint}"))?;
             result.0.insert(endpoint, socket);
         }
         Ok(result)
     }
 
-    async fn bind(&mut self, endpoint: SocketAddr) -> Result<tokio::net::TcpListener> {
-        match self.0.remove(&endpoint) {
-            Some(listener) => Ok(listener),
-            None => tokio::net::TcpListener::bind(endpoint).await
-                .with_context(|| format!("无法绑定监听地址 {endpoint}")),
-        }
+    async fn bind(&mut self, endpoint: SocketAddr, transparent: bool) -> Result<tokio::net::TcpListener> {
+        if let Some(listener) = self.0.remove(&endpoint) { return Ok(listener); }
+        if transparent { proxy_transparent::bind_mode_b(endpoint).await }
+        else { tokio::net::TcpListener::bind(endpoint).await }
+            .with_context(|| format!("无法绑定监听地址 {endpoint}"))
     }
 }
 
@@ -314,7 +315,7 @@ impl ProxyController {
             cfg.xget.clone(), router.clone(), stats.clone(), self.history.clone(),
         )?);
         let mode_a = if let Some(endpoint) = requested.forward {
-            let listener = sockets.bind(endpoint).await?;
+            let listener = sockets.bind(endpoint, false).await?;
             let state = proxy_http::HttpProxyState {
                 cfg: cfg.proxy.clone(), engine: engine.clone(), ca: self.ca.clone(),
                 bound_addr: listener.local_addr()?,
@@ -322,11 +323,11 @@ impl ProxyController {
             Some((listener, Arc::new(state)))
         } else { None };
         let mode_b = if let Some(endpoint) = requested.tls {
-            let https_listener = sockets.bind(endpoint).await?;
-            let https_addr = https_listener.local_addr()?;
+            let https_listener = sockets.bind(endpoint, true).await?;
+            let https_addr = SocketAddr::new(endpoint.ip(), https_listener.local_addr()?.port());
             let (http_listener, http_addr) = if let Some(endpoint) = requested.http {
-                let listener = sockets.bind(endpoint).await?;
-                let addr = listener.local_addr()?;
+                let listener = sockets.bind(endpoint, true).await?;
+                let addr = SocketAddr::new(endpoint.ip(), listener.local_addr()?.port());
                 (Some(listener), Some(addr))
             } else { (None, None) };
             Some(proxy_transparent::TransparentListeners { https_listener, https_addr, http_listener, http_addr })

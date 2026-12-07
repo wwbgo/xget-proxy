@@ -188,6 +188,7 @@ mod pac_tests {
     struct SnapshotStore {
         data: Mutex<PacSnapshot>,
         failures: Mutex<BTreeSet<String>>,
+        fail_restore: Mutex<bool>,
     }
 
     impl SnapshotStore {
@@ -203,7 +204,9 @@ mod pac_tests {
         fn write(&self, scope: &str, key: &str, from: &PacSetting, to: &PacSetting) -> Result<()> {
             let mut data = self.data.lock().unwrap();
             anyhow::ensure!(scope == data.scope && data.settings.get(key) == Some(from), "simulated stale write");
-            anyhow::ensure!(!self.failures.lock().unwrap().contains(key), "simulated write failure");
+            anyhow::ensure!(!self.failures.lock().unwrap().contains(key) &&
+                !(*self.fail_restore.lock().unwrap() && from.url.as_deref() == Some(OURS)),
+                "simulated write failure");
             data.settings.insert(key.to_owned(), to.clone());
             Ok(())
         }
@@ -250,6 +253,30 @@ mod pac_tests {
         assert!(manager.enable_pac(OURS).is_err());
         assert!(!manager.is_managed_active());
         assert_eq!(store.snapshot().unwrap().settings, original.settings);
+    }
+
+    #[test]
+    fn failed_rollback_of_partial_enable_retains_ownership() {
+        let (manager, store) = manager();
+        let baseline = store.snapshot().unwrap();
+        store.failures.lock().unwrap().insert("Wi-Fi".into());
+        *store.fail_restore.lock().unwrap() = true;
+        let error = manager.enable_pac(OURS).unwrap_err();
+        assert!(error.to_string().contains("rollback incomplete"));
+        assert!(manager.is_managed_active());
+        assert_eq!(store.snapshot().unwrap().settings["Ethernet"], setting(OURS, true));
+        *store.fail_restore.lock().unwrap() = false;
+        manager.disable_pac().unwrap();
+        assert_eq!(store.snapshot().unwrap().settings, baseline.settings);
+    }
+
+    #[test]
+    fn no_eligible_service_leaves_settings_alone() {
+        let (manager, store) = manager();
+        store.data.lock().unwrap().eligible.clear();
+        let baseline = store.snapshot().unwrap();
+        assert!(manager.enable_pac(OURS).is_err());
+        assert_eq!(store.snapshot().unwrap().settings, baseline.settings);
     }
 
     #[test]

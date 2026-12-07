@@ -38,7 +38,7 @@ The release target is `aarch64-apple-darwin` only. `x86_64-apple-darwin` is expl
 - Keep Windows behavior working and avoid changing Windows APIs unless a shared abstraction requires it.
 - Avoid adding native Rust framework dependencies where system commands provide stable, inspectable behavior.
 - Administrator authorization may be interactive and can fail; errors must be returned with actionable command context.
-- System hosts writes need administrator authorization. Mode B uses an explicit loopback bind on ports 80/443 rather than a wildcard; check binding on the Apple Silicon runner before changing any hosts entries.
+- System hosts writes need administrator authorization. Mode B scopes privileged-numbered TCP sockets to the loopback interface on macOS and checks that accepted connections target the configured loopback address. Check this on the Apple Silicon runner before changing any hosts entries.
 - The GUI currently requests elevation before startup on Windows. On macOS, elevation must be requested only for operations that need it, so normal GUI startup remains a current-user process.
 - Existing snapshot/API fields are retained for compatibility; platform-specific names and command strings may be generalized.
 

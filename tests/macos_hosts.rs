@@ -15,6 +15,19 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn default_low_ports_bind_to_loopback_without_admin() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let cfg = xget_proxy::config::TransparentConfig::default();
+        let listeners = xget_proxy::proxy_transparent::bind_transparent_proxy(&cfg).await.unwrap();
+        assert_eq!(listeners.https_addr.to_string(), "127.0.0.1:443");
+        assert_eq!(listeners.http_addr.unwrap().to_string(), "127.0.0.1:80");
+        assert!(TcpStream::connect("127.0.0.1:443").is_ok());
+        assert!(TcpStream::connect("127.0.0.1:80").is_ok());
+    });
+}
+
+#[test]
 fn sigterm_restores_custom_hosts_without_elevation() {
     let root = std::env::temp_dir().join(format!("xget-mac-hosts-{:032x}", rand::random::<u128>()));
     fs::create_dir(&root).unwrap();

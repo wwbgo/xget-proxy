@@ -76,11 +76,19 @@ mod platform {
             }
             return Err(error);
         }
-        let key = format!("trustList.{sha1}.trustSettings");
-        match read_tool("/usr/bin/plutil", &["-extract", &key, "json", "-o", "-", path]) {
-            Ok(value) => Ok(Some(value)),
-            Err(_) => Ok(None),
+        let key = format!("trustList.{sha1}");
+        let Ok(record) = read_tool("/usr/bin/plutil", &["-extract", &key, "xml1", "-o", "-", path]) else {
+            return Ok(None);
+        };
+        // A per-certificate record without trustSettings means unrestricted root trust.
+        if !record.contains("<key>trustSettings</key>") {
+            return Ok(Some("[]".into()));
         }
+        let settings = format!("{key}.trustSettings");
+        // Some restricted policies contain binary fields not convertible to JSON.
+        // They still count as an existing entry for removal, but not as root trust.
+        Ok(Some(read_tool("/usr/bin/plutil", &["-extract", &settings, "json", "-o", "-", path])
+            .unwrap_or_else(|_| "null".into())))
     }
 
     pub(crate) fn installed(path: &Path, machine: bool) -> Result<bool> {

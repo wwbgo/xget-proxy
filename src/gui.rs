@@ -230,7 +230,7 @@ pub fn run_desktop_app(
         let app_menu = Menu::new();
         let submenu = Submenu::new("xget-proxy", true);
         let quit = MenuItem::new("退出 xget-proxy", true,
-            Some(Accelerator::new(Some(Modifiers::SUPER), Code::KeyQ)));
+            Some(Accelerator::new(Modifiers::META, Code::KeyQ)));
         submenu.append(&quit)?;
         app_menu.append(&submenu)?;
         (app_menu, quit.id().clone())
@@ -313,7 +313,14 @@ pub fn run_desktop_app(
             #[cfg(target_os = "macos")]
             Event::NewEvents(tao::event::StartCause::Init) => app_menu.init_for_nsapp(),
             #[cfg(target_os = "macos")]
-            Event::Reopen { has_visible_windows: false } => show_and_focus(&window),
+            Event::Reopen { has_visible_windows: false, .. } => show_and_focus(&window),
+            #[cfg(target_os = "macos")]
+            Event::LoopDestroyed if tray_icon.is_some() => {
+                if let Err(e) = rt.block_on(controller.shutdown_all()) {
+                    error!(error = %e, "macOS terminated before system settings could be restored");
+                }
+                let _ = ui_shutdown_tx.send(true);
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
