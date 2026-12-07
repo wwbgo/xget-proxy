@@ -15,16 +15,11 @@
 
 ## macOS（Apple Silicon）
 
-目标平台为 Apple Silicon（`aarch64-apple-darwin`），不提供 Intel 构建。从 GitHub Releases 下载 `xget-proxy-<版本>-macos-arm64.tar.gz` 和 `SHA256SUMS-macos-arm64.txt`，在同一目录核验并解压：
+目标平台为 Apple Silicon（`aarch64-apple-darwin`），不提供 Intel 构建。从 [GitHub Releases](https://github.com/wwbgo/xget-proxy/releases/latest) 下载所需文件：
 
-```sh
-shasum -a 256 -c SHA256SUMS-macos-arm64.txt
-# 将 VERSION 替换为下载的版本号
-VERSION=0.1.6
-tar -xzf "xget-proxy-$VERSION-macos-arm64.tar.gz"
-```
-
-- **桌面版**：打开解压后的 `xget-proxy.app`。关闭窗口不停止代理；在菜单栏中选择“退出 xget-proxy”会先清理托管设置。应用未做 Apple 公证，首次打开可能被 Gatekeeper 拦截。核验来源后，可在“系统设置 → 隐私与安全性”里为该应用选择“仍要打开”，无需关闭 Gatekeeper。
+- **桌面版**：双击 `xget-proxy-<版本>-macos-arm64.dmg`，将 `xget-proxy.app` 拖到磁盘映像里的「应用程序」快捷方式，再从「应用程序」打开。关闭窗口不停止代理；从菜单栏退出会先清理托管设置。应用未做 Apple 公证，首次打开可能被 Gatekeeper 拦截；核验来源后，可在「系统设置 → 隐私与安全性」里为该应用选择「仍要打开」，无需关闭 Gatekeeper。
+- **命令行版**：解压 `xget-proxy-<版本>-macos-arm64-cli.tar.gz`，进入解压后的目录运行 `./xget-proxy`。安装桌面版不会将 CLI 加入 `PATH`。
+- **校验**：也可下载 `SHA256SUMS-macos-arm64.txt`。两个文件都下载时，在下载目录运行 `shasum -a 256 -c SHA256SUMS-macos-arm64.txt`；只下载一个时，运行 `shasum -a 256 文件名`，与校验清单中的对应值比较。
 - **正向代理**：运行 `./xget-proxy`，设置 `export HTTPS_PROXY=http://127.0.0.1:17890 http_proxy=http://127.0.0.1:17890`，或启动桌面版代理后开启系统 PAC。PAC 应用于当前位置下已启用的网络服务；手动代理不变，停机时只恢复仍由应用接管的 PAC。若切换了网络位置，请先切回原位置再重试停止。
 - **Root CA**：在桌面版安装证书，或运行 `./xget-proxy ca install` 将证书添加到用户登录钥匙串并设为信任，按系统提示授权。显式加 `--machine` 操作系统钥匙串。卸载时执行 `./xget-proxy ca uninstall`（系统钥匙串同样加 `--machine`）；使用自带 CA 包的工具参见 `./xget-proxy ca env`。轮换前先退出代理和桌面版，再从所有已安装的钥匙串卸载旧 CA，最后运行 `./xget-proxy ca init --force`。
 - **透明代理**：运行 `./xget-proxy --hosts` 或在桌面版启用透明模式，按提示授权修改 `/etc/hosts`。默认使用 `127.0.0.1:80/443`；端口须空闲。普通启动不需要用 `sudo`。同一 hosts 文件只允许一个实例接管；强制退出后，确认没有其他实例在使用透明模式，再运行 `./xget-proxy hosts clean` 清理残留条目，并在“系统设置 → 网络 → 当前服务 → 详细信息 → 代理”中检查是否残留指向本机的 PAC。
@@ -137,4 +132,4 @@ min_interval_ms = 0
 
 本地安装 Inno Setup 并将 `ISCC.exe` 加入 `PATH` 后，运行 `pwsh -File scripts/package-windows.ps1`。产物位于 `target/release-installer`。
 
-推送与 `Cargo.toml` 版本一致的 `v<版本>` 标签后，GitHub Actions 会分别测试并构建 Windows x64 安装包和 macOS arm64 归档，通过验证后将两个平台的产物与各自的 SHA-256 校验文件一起发布。
+推送与 `Cargo.toml` 版本一致的 `v<版本>` 标签后，GitHub Actions 会分别测试并构建 Windows x64 安装包、macOS Apple Silicon 桌面 DMG 和 CLI 压缩包，通过验证后将产物和各平台的 SHA-256 校验文件一起发布。

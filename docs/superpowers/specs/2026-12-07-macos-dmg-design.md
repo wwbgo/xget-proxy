@@ -1,0 +1,5 @@
+# macOS desktop distribution
+
+Desktop users want to install by dragging the app into Applications. Replace the combined macOS archive with a read-only compressed DMG containing `xget-proxy.app` and an `Applications` link to `/Applications`. Use macOS `hdiutil`, retain the existing ad-hoc app signature, and leave notarization and custom Finder decoration out of scope. A flat installer package runs an installation flow instead of supporting drag-and-drop; a plain archive has no mounted install volume. The approved DMG is the desktop download.
+
+Keep an independent CLI tarball with the executable, README, and example configuration. Neither asset changes PATH or writes system settings at installation time. Build only Apple Silicon; preserve Windows packaging and the release tag/version check. Publish both macOS assets with a shared SHA-256 manifest. The macOS smoke test must verify and mount the DMG, validate the Applications link, test a copy of the app, and exercise the CLI from its own archive.

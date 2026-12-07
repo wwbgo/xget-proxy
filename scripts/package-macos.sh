@@ -21,11 +21,14 @@ out="target/release-macos"
 name="xget-proxy-$version-macos-arm64"
 staging=$(mktemp -d)
 trap 'rm -rf -- "$staging"' EXIT
-bundle="$staging/$name/xget-proxy.app"
-mkdir -p "$out" "$bundle/Contents/MacOS"
-install -m 755 "$binaries/xget-proxy" "$staging/$name/xget-proxy"
+desktop="$staging/desktop"
+cli="$staging/$name-cli"
+artifacts="$staging/artifacts"
+bundle="$desktop/xget-proxy.app"
+mkdir -p "$bundle/Contents/MacOS" "$cli" "$artifacts"
+install -m 755 "$binaries/xget-proxy" "$cli/xget-proxy"
 install -m 755 "$binaries/xget-proxy-gui" "$bundle/Contents/MacOS/xget-proxy-gui"
-cp README.md xget-proxy.example.toml "$staging/$name/"
+cp README.md xget-proxy.example.toml "$cli/"
 cat > "$bundle/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -43,6 +46,10 @@ cat > "$bundle/Contents/Info.plist" <<EOF
 </plist>
 EOF
 codesign --force --sign - --timestamp=none "$bundle"
-COPYFILE_DISABLE=1 tar -czf "$out/$name.tar.gz" -C "$staging" "$name"
-(cd "$out" && shasum -a 256 "$name.tar.gz" > SHA256SUMS-macos-arm64.txt)
-bash scripts/smoke-macos.sh "$out" "$version"
+ln -s /Applications "$desktop/Applications"
+hdiutil create -volname "xget-proxy" -srcfolder "$desktop" -fs HFS+ -format UDZO "$artifacts/$name.dmg"
+COPYFILE_DISABLE=1 tar -czf "$artifacts/$name-cli.tar.gz" -C "$staging" "$name-cli"
+(cd "$artifacts" && shasum -a 256 "$name.dmg" "$name-cli.tar.gz" > SHA256SUMS-macos-arm64.txt)
+bash scripts/smoke-macos.sh "$artifacts" "$version"
+mkdir -p "$out"
+mv -f "$artifacts/$name.dmg" "$artifacts/$name-cli.tar.gz" "$artifacts/SHA256SUMS-macos-arm64.txt" "$out/"

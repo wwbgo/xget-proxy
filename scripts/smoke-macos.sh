@@ -1,26 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Validate the archive without launching the GUI or editing system settings.
+# Validate both downloads without launching the GUI or editing system settings.
 out=${1:?usage: smoke-macos.sh RELEASE_DIR VERSION}
 version=${2:?usage: smoke-macos.sh RELEASE_DIR VERSION}
 name="xget-proxy-$version-macos-arm64"
-[[ -s "$out/$name.tar.gz" && -s "$out/SHA256SUMS-macos-arm64.txt" ]] || {
-  echo "Missing Apple Silicon archive or checksum" >&2
+dmg="$out/$name.dmg"
+cli_archive="$out/$name-cli.tar.gz"
+[[ -s "$dmg" && -s "$cli_archive" && -s "$out/SHA256SUMS-macos-arm64.txt" ]] || {
+  echo "Missing Apple Silicon DMG, CLI archive, or checksum" >&2
   exit 1
 }
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
 scratch=$(mktemp -d)
+mount="$scratch/mount"
+mounted=false
 pid=''
 cleanup() {
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+  if [[ "$mounted" == true ]] && ! hdiutil detach "$mount"; then
+    echo "Could not detach DMG at $mount" >&2
+    return 1
+  fi
   rm -rf -- "$scratch"
 }
 trap cleanup EXIT
-(cd "$out" && shasum -a 256 -c SHA256SUMS-macos-arm64.txt)
-tar -xzf "$out/$name.tar.gz" -C "$scratch"
-cli="$scratch/$name/xget-proxy"
-app="$scratch/$name/xget-proxy.app"
+bash "$(dirname "$0")/verify-macos-checksums.sh" "$out" "$version"
+hdiutil verify "$dmg"
+mkdir "$mount" "$scratch/Applications"
+hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+mounted=true
+[[ -L "$mount/Applications" && $(readlink "$mount/Applications") == /Applications ]]
+app="$scratch/Applications/xget-proxy.app"
+ditto "$mount/xget-proxy.app" "$app"
+hdiutil detach "$mount"
+mounted=false
+tar -xzf "$cli_archive" -C "$scratch"
+cli="$scratch/$name-cli/xget-proxy"
 gui="$app/Contents/MacOS/xget-proxy-gui"
 for bin in "$cli" "$gui"; do
   [[ -x "$bin" && $(lipo -archs "$bin") == arm64 ]]

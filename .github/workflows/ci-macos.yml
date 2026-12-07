@@ -23,5 +23,7 @@ jobs:
           rustup toolchain install 1.99.0 --profile minimal
           rustup override set 1.99.0
           cargo test --locked --all-targets --target aarch64-apple-darwin
+      - name: Test macOS checksum validation
+        run: bash scripts/test-macos-checksums.sh
       - name: Smoke-test the release package
         run: bash scripts/package-macos.sh
