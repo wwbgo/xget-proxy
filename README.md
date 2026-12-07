@@ -6,14 +6,31 @@
 
 - **双模合一，核心复用**：
   - **模式 A（默认，无需管理员权限）**：选择性 MITM HTTP/HTTPS 正向代理（默认 `127.0.0.1:17890`，避开常见 `7897` 端口）。仅对命中的 Xget 域名解密并改写路径转发；**非目标域名不解密 TLS，直接 TCP 透传**（可配置链式转交 `passthrough_proxy`）。同时内置 `/proxy.pac`、`/ca.crt`、`/_xget/status`。
-  - **模式 B（`--hosts`，需管理员权限）**：自动维护 Windows `hosts` 指向 `127.0.0.2`，本地监听 `127.0.0.2:443/80`，按 TLS **SNI** 动态签发证书并转发到 Xget，退出（`Ctrl+C`）时自动还原 `hosts` 并刷新 DNS 缓存。**连 `HTTPS_PROXY` 都无需配置**，对不认代理环境变量的第三方程序也彻底无感知。
+  - **模式 B（`--hosts`，需管理员权限）**：自动维护系统 `hosts`，本地监听回环地址的 `443/80` 端口（Windows 默认 `127.0.0.2`，macOS 默认 `127.0.0.1`），按 TLS **SNI** 动态签发证书并转发到 Xget，退出（`Ctrl+C`）时自动还原 `hosts` 并刷新 DNS 缓存。**连 `HTTPS_PROXY` 都无需配置**，对不认代理环境变量的第三方程序也彻底无感知。
 - **完整 Xget 路由目录**：内置对齐 `xixu-me/xget` 的全部平台规则（含 `github.com` -> `/gh/...`、`raw.githubusercontent.com` -> `/gh/<owner>/<repo>/raw/...`、`gist.github.com` -> `/gist/...`、`crates.io`、`pypi.org`、`registry.npmjs.org`、`huggingface.co` 等），支持按平台启停与自定义规则。
 - **应对公共节点 429 限流**：内置并发控制（`max_concurrency`）、最小请求间隔节流（`min_interval_ms`）、`429/502/503/504` 指数退避与 `Retry-After` 重试（支持缓冲 ≤ 1MiB 的 `git-upload-pack` POST 请求以便重试）、多节点自动故障切换。
 - **桌面配置窗口 + 右下角系统托盘**：提供开箱即用的 `xget-proxy-gui.exe`（无黑框，双开/点击关闭自动最小化到托盘），内置状态绿/灰/红指示点、一键启停代理、一键切换 Windows 系统代理（PAC）、一键安装 Root CA、节点/平台可视化配置与 URL 改写测试。
 - **手动启动 + 状态记忆**：程序启动只打开配置窗口和托盘，不会自动开启代理；点击“启动代理”或托盘菜单后，程序记住上次开启状态并在下次界面中提示。代理仍需用户明确点击启动。
 - **内置 CA 管理**：一键生成并导入 Windows 受信任根证书库（`xget-proxy ca install`，默认当前用户库无需管理员权限）。
 
-## 快速开始
+## macOS（Apple Silicon）
+
+目标平台为 Apple Silicon（`aarch64-apple-darwin`），不提供 Intel 构建。从 GitHub Releases 下载 `xget-proxy-<版本>-macos-arm64.tar.gz` 和 `SHA256SUMS-macos-arm64.txt`，在同一目录核验并解压：
+
+```sh
+shasum -a 256 -c SHA256SUMS-macos-arm64.txt
+# 将 VERSION 替换为下载的版本号
+VERSION=0.1.4
+tar -xzf "xget-proxy-$VERSION-macos-arm64.tar.gz"
+```
+
+- **桌面版**：打开解压后的 `xget-proxy.app`。关闭窗口不停止代理；在菜单栏中选择“退出 xget-proxy”会先清理托管设置。应用未做 Apple 公证，首次打开可能被 Gatekeeper 拦截。核验来源后，可在“系统设置 → 隐私与安全性”里为该应用选择“仍要打开”，无需关闭 Gatekeeper。
+- **正向代理**：运行 `./xget-proxy`，设置 `export HTTPS_PROXY=http://127.0.0.1:17890 http_proxy=http://127.0.0.1:17890`，或启动桌面版代理后开启系统 PAC。PAC 应用于当前位置下已启用的网络服务；手动代理不变，停机时只恢复仍由应用接管的 PAC。若切换了网络位置，请先切回原位置再重试停止。
+- **Root CA**：在桌面版安装证书，或运行 `./xget-proxy ca install` 将证书添加到用户登录钥匙串并设为信任，按系统提示授权。显式加 `--machine` 操作系统钥匙串。卸载时执行 `./xget-proxy ca uninstall`（系统钥匙串同样加 `--machine`）；使用自带 CA 包的工具参见 `./xget-proxy ca env`。
+- **透明代理**：运行 `./xget-proxy --hosts` 或在桌面版启用透明模式，按提示授权修改 `/etc/hosts`。默认使用 `127.0.0.1:80/443`；端口须空闲。普通启动不需要用 `sudo`。强制退出后可运行 `./xget-proxy hosts clean`，并在“系统设置 → 网络 → 当前服务 → 详细信息 → 代理”中检查是否残留指向本机的 PAC。
+- **从源码构建**：在 Apple Silicon Mac 上运行 `bash scripts/package-macos.sh`，产物位于 `target/release-macos`。实机验收应覆盖 Finder 首次启动、CA 安装/卸载、PAC 恢复及 hosts 清理，并在各授权提示取消一次，确认旧设置不被覆盖。
+
+## Windows 快速开始
 
 ### 1. 安装
 
@@ -120,4 +137,4 @@ min_interval_ms = 0
 
 本地安装 Inno Setup 并将 `ISCC.exe` 加入 `PATH` 后，运行 `pwsh -File scripts/package-windows.ps1`。产物位于 `target/release-installer`。
 
-推送与 `Cargo.toml` 版本一致的 `v<版本>` 标签后，GitHub Actions 会测试、构建并验证 Windows x64 安装包，然后将安装程序和 SHA-256 校验文件发布到该标签的 GitHub Release。
+推送与 `Cargo.toml` 版本一致的 `v<版本>` 标签后，GitHub Actions 会分别测试并构建 Windows x64 安装包和 macOS arm64 归档，通过验证后将两个平台的产物与各自的 SHA-256 校验文件一起发布。

@@ -1,4 +1,4 @@
-name: Windows release
+name: Windows and macOS release
 
 on:
   push:
@@ -88,8 +88,32 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  build-macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test and package Apple Silicon build
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup override set 1.99.0
+          cargo test --locked --all-targets --target aarch64-apple-darwin
+          bash scripts/package-macos.sh "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-arm64
+          path: |
+            target/release-macos/*.tar.gz
+            target/release-macos/SHA256SUMS-macos-arm64.txt
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -98,6 +122,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-installer
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-arm64
           path: release
 
       - name: Publish GitHub Release
@@ -108,23 +136,31 @@ jobs:
           TAG: ${{ github.ref_name }}
         working-directory: release
         run: |
+          set -euo pipefail
           setup="xget-proxy-${TAG#v}-win-x64-setup.exe"
+          archive="xget-proxy-${TAG#v}-macos-arm64.tar.gz"
+          mac_sums=SHA256SUMS-macos-arm64.txt
+          assets=("$setup" SHA256SUMS.txt "$archive" "$mac_sums")
           sha256sum --check SHA256SUMS.txt
-          test -s "$setup"
-          test -s SHA256SUMS.txt
+          sha256sum --check "$mac_sums"
+          for asset in "${assets[@]}"; do test -s "$asset"; done
           release_fields='isDraft,assets'
           if ! state=$(gh release view "$TAG" --json "$release_fields"); then
             gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --draft
             state=$(gh release view "$TAG" --json "$release_fields")
           fi
-          if jq -e '.isDraft' <<< "$state"; then
-            gh release upload "$TAG" "$setup" SHA256SUMS.txt --clobber
-            state=$(gh release view "$TAG" --json "$release_fields")
-            for asset in "$setup" SHA256SUMS.txt; do
+          verify_assets() {
+            for asset in "${assets[@]}"; do
               jq -e --arg name "$asset" --argjson size "$(stat -c %s "$asset")" \
                 '.assets | any(.name == $name and .size == $size and .state == "uploaded")' <<< "$state"
             done
+          }
+          if jq -e '.isDraft' <<< "$state"; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            state=$(gh release view "$TAG" --json "$release_fields")
+            verify_assets
             gh release edit "$TAG" --draft=false
           fi
-          gh release view "$TAG" --json "$release_fields" | jq -e --arg name "$setup" \
-            '(.isDraft | not) and (.assets | any(.name == $name and .state == "uploaded")) and (.assets | any(.name == "SHA256SUMS.txt" and .state == "uploaded"))'
+          state=$(gh release view "$TAG" --json "$release_fields")
+          jq -e '.isDraft | not' <<< "$state"
+          verify_assets
