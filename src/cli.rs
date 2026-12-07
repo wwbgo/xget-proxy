@@ -37,7 +37,7 @@ pub struct RunOpts {
     #[arg(long)]
     pub hosts_only: bool,
 
-    /// Override Mode B bind IP (default 127.0.0.2)
+    /// Override Mode B bind IP (default 127.0.0.1 on macOS, 127.0.0.2 on Windows)
     #[arg(long)]
     pub bind_ip: Option<String>,
 

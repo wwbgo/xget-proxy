@@ -27,6 +27,26 @@ fn authorize(script: &str, args: &[&str]) -> Result<String> {
     checked_output("macOS administrator operation", output)
 }
 
+pub(crate) fn write_system_hosts(expected: &str, replacement: &str) -> Result<String> {
+    let script = r#"set -eu
+file=/private/etc/hosts
+[ -f "$file" ] && [ ! -L "$file" ] || exit 1
+umask 077
+tmpdir=$(/usr/bin/mktemp -d /private/etc/.xget-hosts.XXXXXXXX)
+trap '/bin/rm -f "$tmpdir/hosts"; /bin/rmdir "$tmpdir"' EXIT
+/bin/cp -p "$file" "$tmpdir/hosts"
+printf '%s' "$2" > "$tmpdir/hosts"
+if ! printf '%s' "$1" | /usr/bin/cmp -s - "$file"; then
+    printf '%s\n' 'System hosts changed externally; please retry' >&2
+    exit 1
+fi
+/bin/mv -f "$tmpdir/hosts" "$file"
+/usr/bin/dscacheutil -flushcache 2>&1 || printf '%s\n' 'dscacheutil failed'
+/usr/bin/killall -HUP mDNSResponder 2>&1 || printf '%s\n' 'mDNSResponder reload failed'
+"#;
+    authorize(script, &[expected, replacement])
+}
+
 pub(crate) fn change_system_ca(pem: &str, removal: Option<(&str, bool)>) -> Result<String> {
     let script = r#"set -eu
 umask 077

@@ -26,7 +26,9 @@ pub struct TransparentListeners {
 
 /// Bind Mode B transparent listeners (`bind_ip:443` and optionally `bind_ip:80`).
 pub async fn bind_transparent_proxy(cfg: &TransparentConfig) -> Result<TransparentListeners> {
-    let https_bind = format!("{}:{}", cfg.bind_ip, cfg.https_port);
+    let ip: std::net::IpAddr = cfg.bind_ip.parse().context("invalid Mode B loopback IP")?;
+    anyhow::ensure!(ip.is_loopback(), "Mode B must listen on loopback");
+    let https_bind = SocketAddr::new(ip, cfg.https_port);
     let https_listener = TcpListener::bind(&https_bind).await.with_context(|| {
         format!(
             "failed to bind Mode B HTTPS transparent listener on {} (Administrator privileges or port conflict?)",
@@ -36,11 +38,14 @@ pub async fn bind_transparent_proxy(cfg: &TransparentConfig) -> Result<Transpare
     let https_addr = https_listener.local_addr()?;
 
     let (http_listener, http_addr) = if cfg.http_port > 0 {
-        let http_bind = format!("{}:{}", cfg.bind_ip, cfg.http_port);
+        let http_bind = SocketAddr::new(ip, cfg.http_port);
         match TcpListener::bind(&http_bind).await {
             Ok(l) => {
                 let a = l.local_addr()?;
                 (Some(l), Some(a))
+            }
+            Err(e) if cfg!(target_os = "macos") => {
+                return Err(e).context(format!("failed to bind Mode B HTTP on {http_bind}; choose an available loopback port or disable plain HTTP"));
             }
             Err(e) => {
                 warn!(

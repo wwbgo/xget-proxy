@@ -312,6 +312,28 @@ async fn run_server(
         None
     };
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tx_sig = shutdown_tx.clone();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        // Register before modifying hosts, including while an authorization prompt is open.
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::spawn(async move {
+            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+            info!("received shutdown signal; restoring state");
+            let _ = tx_sig.send(true);
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!("received Ctrl+C; restoring state");
+            let _ = tx_sig.send(true);
+        }
+    });
+
     // Install managed hosts entries only after Mode B sockets are successfully bound
     let mut hosts_guard = if cfg.transparent.enabled && cfg.transparent.manage_hosts {
         let hosts_path = cfg
@@ -328,17 +350,6 @@ async fn run_server(
     } else {
         None
     };
-
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    // Spawn Ctrl+C signal listener
-    let tx_sig = shutdown_tx.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            info!("received Ctrl+C — shutting down and restoring state...");
-            let _ = tx_sig.send(true);
-        }
-    });
 
     if let Some((_, ref state)) = mode_a {
         info!(

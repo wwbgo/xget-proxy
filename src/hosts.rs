@@ -1,8 +1,12 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use tracing::{info, warn};
+
+#[cfg(target_os = "macos")]
+mod darwin;
 
 const BEGIN_MARKER: &str = "# >>> xget-proxy (managed, do not edit) >>>";
 const END_MARKER: &str = "# <<< xget-proxy <<<";
@@ -99,18 +103,25 @@ pub fn clean_hosts_file(path: &Path) -> Result<bool> {
         return Ok(false);
     }
     let cleaned = strip_managed_block(&existing);
-    fs::write(path, cleaned).with_context(|| {
-        format!(
-            "failed to write hosts file {} (Administrator privileges required)",
-            path.display()
-        )
-    })?;
-    flush_dns_cache();
+    write_hosts(path, &existing, &cleaned)?;
     Ok(true)
 }
 
+fn write_hosts(path: &Path, expected: &str, updated: &str) -> Result<()> {
+    if expected == updated { return Ok(()); }
+    #[cfg(target_os = "macos")]
+    if path == Path::new("/etc/hosts") || path == Path::new("/private/etc/hosts") {
+        return darwin::replace_system_hosts(expected, updated);
+    }
+    anyhow::ensure!(fs::read_to_string(path)? == expected, "hosts file changed; retry the operation");
+    fs::write(path, updated).with_context(|| format!("failed to write hosts file {}", path.display()))?;
+    flush_dns_cache();
+    Ok(())
+}
+
 pub fn flush_dns_cache() {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         match Command::new("ipconfig").arg("/flushdns").output() {
             Ok(out) if out.status.success() => info!("flushed Windows DNS resolver cache"),
             Ok(out) => warn!(
@@ -130,16 +141,14 @@ pub struct HostsGuard {
 
 impl HostsGuard {
     pub fn install(path: PathBuf, bind_ip: &str, hosts: &[String]) -> Result<Self> {
+        let ip: std::net::IpAddr = bind_ip.parse().context("invalid hosts loopback IP")?;
+        anyhow::ensure!(ip.is_loopback(), "hosts mappings require a loopback IP");
+        anyhow::ensure!(hosts.iter().all(|host| !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))), "invalid domain in managed hosts entries");
         let existing = fs::read_to_string(&path)
             .with_context(|| format!("failed to read hosts file {}", path.display()))?;
         let updated = apply_managed_block(&existing, bind_ip, hosts);
-        fs::write(&path, updated).with_context(|| {
-            format!(
-                "failed to write hosts file {} — please run xget-proxy as Administrator when using --hosts",
-                path.display()
-            )
-        })?;
-        flush_dns_cache();
+        write_hosts(&path, &existing, &updated)
+            .with_context(|| format!("Could not update hosts file {} (system file needs administrator authorization)", path.display()))?;
         info!(
             path = %path.display(),
             bind_ip = %bind_ip,
@@ -173,6 +182,20 @@ impl Drop for HostsGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_custom_hosts_that_could_insert_additional_mappings() {
+        let path = std::env::temp_dir().join(format!("xget-hosts-{:032x}", rand::random::<u128>()));
+        let baseline = "127.0.0.1 localhost\n";
+        fs::write(&path, baseline).unwrap();
+        let result = HostsGuard::install(path.clone(), "127.0.0.1", &["github.com\n127.0.0.1 extra.invalid".into()]);
+        let content = fs::read_to_string(&path).unwrap();
+        let ok = result.is_err();
+        drop(result);
+        fs::remove_file(path).unwrap();
+        assert!(ok);
+        assert_eq!(content, baseline);
+    }
 
     #[test]
     fn hosts_apply_is_idempotent_and_strips_cleanly() {

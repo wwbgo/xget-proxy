@@ -65,7 +65,7 @@ pub struct TransparentConfig {
     pub https_port: u16,
     /// Optional HTTP port (default 80; set to 0 to disable plain HTTP listener).
     pub http_port: u16,
-    /// Whether to automatically manage the Windows hosts file on start/exit.
+    /// Whether to automatically manage the system hosts file on start/exit.
     pub manage_hosts: bool,
     /// Optional custom hosts file path (defaults to OS hosts path).
     pub hosts_path: Option<PathBuf>,
@@ -147,7 +147,7 @@ impl Default for TransparentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            bind_ip: "127.0.0.2".to_string(),
+            bind_ip: if cfg!(target_os = "macos") { "127.0.0.1" } else { "127.0.0.2" }.into(),
             https_port: 443,
             http_port: 80,
             manage_hosts: true,

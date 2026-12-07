@@ -759,7 +759,9 @@ function populateConfigForm(s) {
   document.getElementById('fInterval').value = c.xget.min_interval_ms ?? 300;
   document.getElementById('fModeA').checked = !!c.proxy.enabled;
   document.getElementById('fModeB').checked = !!c.transparent.enabled;
-  document.getElementById('fBindIp').value = c.transparent.bind_ip || '127.0.0.2';
+  const bindInput = document.getElementById('fBindIp');
+  bindInput.placeholder = s.windows ? '127.0.0.2' : '127.0.0.1';
+  bindInput.value = c.transparent.bind_ip || bindInput.placeholder;
 
   selectedPlatforms = new Set(s.platforms.filter(p => p.enabled).map(p => p.key));
   renderPlatforms();
@@ -843,7 +845,7 @@ async function saveConfig() {
   cfg.xget.min_interval_ms = Math.max(0, parseInt(document.getElementById('fInterval').value, 10) || 0);
 
   cfg.transparent.enabled = document.getElementById('fModeB').checked;
-  cfg.transparent.bind_ip = document.getElementById('fBindIp').value.trim() || '127.0.0.2';
+  cfg.transparent.bind_ip = document.getElementById('fBindIp').value.trim() || (latestState?.windows ? '127.0.0.2' : '127.0.0.1');
 
   const allCount = latestState.platforms.length;
   if (selectedPlatforms.size === allCount && allCount > 0) {

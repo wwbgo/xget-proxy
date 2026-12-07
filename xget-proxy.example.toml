@@ -33,7 +33,8 @@ listen_addr = "127.0.0.1:17890"
 # Mode B: Hosts + local SNI transparent proxy (requires Administrator privileges)
 # Can also be turned on at runtime with: xget-proxy --hosts  or  xget-proxy --hosts-only
 enabled = false
-bind_ip = "127.0.0.2"
+# Platform default: 127.0.0.2 on Windows, 127.0.0.1 on macOS.
+# bind_ip = "127.0.0.1"
 https_port = 443
 http_port = 80
 manage_hosts = true
