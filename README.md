@@ -20,7 +20,7 @@
 ```sh
 shasum -a 256 -c SHA256SUMS-macos-arm64.txt
 # 将 VERSION 替换为下载的版本号
-VERSION=0.1.5
+VERSION=0.1.6
 tar -xzf "xget-proxy-$VERSION-macos-arm64.tar.gz"
 ```
 

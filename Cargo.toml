@@ -1,6 +1,6 @@
 [package]
 name = "xget-proxy"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Transparent local MITM + Hosts/SNI proxy backed by Xget (xixu-me/xget)"
 license = "MIT"
