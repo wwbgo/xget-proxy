@@ -1,7 +1,11 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
+
+#[cfg(any(target_os = "macos", test))]
+mod darwin;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SysProxyState {
@@ -10,68 +14,126 @@ pub struct SysProxyState {
     pub manual_server: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PacSetting {
+    url: Option<String>,
+    enabled: bool,
+}
+
+#[derive(Clone, Default)]
+struct PacSnapshot {
+    scope: String,
+    settings: BTreeMap<String, PacSetting>,
+    eligible: BTreeSet<String>,
+}
+
 trait PacStore: Send + Sync {
-    fn read(&self) -> Result<SysProxyState>;
-    fn write(&self, url: Option<&str>) -> Result<()>;
+    fn summary(&self) -> Result<SysProxyState>;
+    fn snapshot(&self) -> Result<PacSnapshot>;
+    fn write(&self, scope: &str, key: &str, from: &PacSetting, to: &PacSetting) -> Result<()>;
+    fn intermediate(&self, _from: &PacSetting, _to: &PacSetting) -> Option<PacSetting> { None }
 }
 
-struct WindowsPacStore;
-impl PacStore for WindowsPacStore {
-    fn read(&self) -> Result<SysProxyState> { read_windows_inet_settings() }
-    fn write(&self, url: Option<&str>) -> Result<()> { set_windows_pac_url(url) }
+#[cfg(not(target_os = "macos"))]
+struct SinglePacStore;
+#[cfg(not(target_os = "macos"))]
+impl PacStore for SinglePacStore {
+    fn summary(&self) -> Result<SysProxyState> { read_windows_inet_settings() }
+
+    fn snapshot(&self) -> Result<PacSnapshot> {
+        let url = self.summary()?.pac_url;
+        Ok(PacSnapshot {
+            settings: [(String::new(), PacSetting { enabled: url.is_some(), url })].into(),
+            eligible: [String::new()].into(),
+            ..Default::default()
+        })
+    }
+
+    fn write(&self, _: &str, _: &str, from: &PacSetting, to: &PacSetting) -> Result<()> {
+        anyhow::ensure!(self.summary()?.pac_url == from.url, "System PAC changed externally");
+        set_windows_pac_url(to.url.as_deref())?;
+        anyhow::ensure!(self.summary()?.pac_url == to.url, "System PAC change could not be verified");
+        Ok(())
+    }
 }
 
-/// Owns the temporary current-user PAC setting.
 pub struct SysProxyManager {
     store: Box<dyn PacStore>,
     inner: Mutex<ManagedPac>,
 }
+
 impl Default for SysProxyManager {
     fn default() -> Self {
-        Self { store: Box::new(WindowsPacStore), inner: Mutex::default() }
+        #[cfg(target_os = "macos")]
+        let store = Box::new(darwin::MacPacStore);
+        #[cfg(not(target_os = "macos"))]
+        let store = Box::new(SinglePacStore);
+        Self { store, inner: Mutex::default() }
     }
+}
+
+struct OwnedSetting {
+    previous: PacSetting,
+    written: Vec<PacSetting>,
 }
 
 #[derive(Default)]
 struct ManagedPac {
-    active_url: Option<String>,
-    previous_url: Option<String>,
+    scope: String,
+    services: BTreeMap<String, OwnedSetting>,
 }
+
+#[derive(Clone)]
+pub(crate) struct PacResume(PacSnapshot);
 
 impl SysProxyManager {
     pub fn read_system_state(&self) -> SysProxyState {
-        self.store.read().unwrap_or_default()
+        self.store.summary().unwrap_or_default()
     }
 
     pub fn is_managed_active(&self) -> bool {
-        let state = self.inner.lock().unwrap();
-        state.active_url.as_ref().is_some_and(|url| self.read_system_state().pac_url.as_ref() == Some(url))
+        // An authorization dialog can be open while the GUI refreshes its state.
+        self.inner.try_lock().map_or(true, |state| !state.services.is_empty())
     }
 
     pub fn enable_pac(&self, pac_url: &str) -> Result<()> {
         self.enable(pac_url, None)
     }
 
-    fn enable(&self, pac_url: &str, expected_previous: Option<&Option<String>>) -> Result<()> {
+    fn enable(&self, url: &str, resume: Option<&PacResume>) -> Result<()> {
         let mut state = self.inner.lock().unwrap();
-        let current = self.store.read()?.pac_url;
-        if let Some(expected) = expected_previous {
-            anyhow::ensure!(&current == expected, "系统 PAC 已被其他程序修改，未覆盖该设置");
-        }
-        if state.active_url.as_ref() != current.as_ref() || state.active_url.is_none() {
-            if current.as_deref() == Some(pac_url) {
-                return Err(anyhow!("此 PAC 已由系统配置，未接管原有设置"));
+        anyhow::ensure!(state.services.is_empty(), "Disable the managed system PAC before changing it");
+        let current = self.store.snapshot()?;
+        let keys = if let Some(PacResume(previous)) = resume {
+            anyhow::ensure!(current.scope == previous.scope, "Network location changed; PAC was not re-enabled");
+            anyhow::ensure!(previous.settings.iter().all(|(key, value)| current.settings.get(key) == Some(value) && current.eligible.contains(key)),
+                "System PAC changed externally; it was not re-enabled");
+            previous.settings.keys().cloned().collect()
+        } else {
+            current.eligible.clone()
+        };
+        anyhow::ensure!(!keys.is_empty(), "No enabled network services for system PAC");
+        let target = PacSetting { url: Some(url.to_owned()), enabled: true };
+        anyhow::ensure!(keys.iter().all(|key| current.settings.get(key) != Some(&target)),
+            "System PAC already points to this proxy and was not taken over");
+        state.scope = current.scope;
+        for key in keys {
+            let previous = current.settings[&key].clone();
+            let mut written = vec![target.clone()];
+            written.extend(self.store.intermediate(&previous, &target));
+            state.services.insert(key.clone(), OwnedSetting { previous: previous.clone(), written });
+            if let Err(error) = self.store.write(&state.scope, &key, &previous, &target) {
+                let rollback = self.restore(&mut state);
+                return match rollback {
+                    Ok(_) => Err(error.context(format!("Could not set PAC for {key:?}"))),
+                    Err(rollback) => Err(anyhow!("Could not set PAC for {key:?}: {error:#}; rollback incomplete: {rollback:#}")),
+                };
             }
-            state.previous_url = current;
-            state.active_url = None;
         }
-        self.store.write(Some(pac_url))?;
-        state.active_url = Some(pac_url.to_owned());
-        anyhow::ensure!(self.store.read()?.pac_url.as_deref() == Some(pac_url), "系统 PAC 设置未生效");
         Ok(())
     }
 
-    pub(crate) fn resume_pac(&self, url: &str, previous: &Option<String>) -> Result<()> {
+    pub(crate) fn resume_pac(&self, url: &str, previous: &PacResume) -> Result<()> {
         self.enable(url, Some(previous))
     }
 
@@ -79,22 +141,42 @@ impl SysProxyManager {
         self.release_pac().map(|_| ())
     }
 
-    // Some(None) means our PAC was removed and there was no previous setting.
-    pub(crate) fn release_pac(&self) -> Result<Option<Option<String>>> {
-        let mut state = self.inner.lock().unwrap();
-        let Some(ref owned) = state.active_url else { return Ok(None) };
-        if self.store.read()?.pac_url.as_ref() != Some(owned) {
-            *state = ManagedPac::default();
-            return Ok(None);
-        }
-        let previous = state.previous_url.clone();
-        self.store.write(previous.as_deref())?;
-        anyhow::ensure!(self.store.read()?.pac_url == previous, "未能确认原有系统 PAC 已恢复");
-        *state = ManagedPac::default();
-        Ok(Some(previous))
+    pub(crate) fn release_pac(&self) -> Result<Option<PacResume>> {
+        self.restore(&mut self.inner.lock().unwrap())
     }
 
-
+    fn restore(&self, state: &mut ManagedPac) -> Result<Option<PacResume>> {
+        if state.services.is_empty() { return Ok(None); }
+        let current = self.store.snapshot()?;
+        anyhow::ensure!(current.scope == state.scope, "Restore the previous network location before retrying PAC cleanup");
+        let mut restored = PacSnapshot { scope: state.scope.clone(), ..Default::default() };
+        let mut errors = Vec::new();
+        state.services.retain(|key, owned| {
+            let Some(setting) = current.settings.get(key) else {
+                // The service was deleted, and cannot use the PAC anymore.
+                return false;
+            };
+            if setting == &owned.previous || !owned.written.contains(setting) {
+                return false;
+            }
+            let intermediate = self.store.intermediate(setting, &owned.previous);
+            match self.store.write(&state.scope, key, setting, &owned.previous) {
+                Ok(()) => {
+                    restored.settings.insert(key.clone(), owned.previous.clone());
+                    false
+                }
+                Err(error) => {
+                    if let Some(step) = intermediate {
+                        if !owned.written.contains(&step) { owned.written.push(step); }
+                    }
+                    errors.push(format!("{key:?}: {error:#}"));
+                    true
+                }
+            }
+        });
+        anyhow::ensure!(errors.is_empty(), "PAC restoration failed: {}", errors.join("; "));
+        Ok((!restored.settings.is_empty()).then_some(PacResume(restored)))
+    }
 }
 
 #[cfg(test)]
@@ -103,40 +185,99 @@ mod pac_tests {
     use std::sync::Arc;
 
     #[derive(Default)]
-    struct Store(Mutex<(Option<String>, bool)>);
-    impl PacStore for Arc<Store> {
-        fn read(&self) -> Result<SysProxyState> {
-            Ok(SysProxyState { pac_url: self.0.lock().unwrap().0.clone(), ..Default::default() })
+    struct SnapshotStore {
+        data: Mutex<PacSnapshot>,
+        failures: Mutex<BTreeSet<String>>,
+    }
+
+    impl SnapshotStore {
+        fn new(snapshot: PacSnapshot) -> Self {
+            Self { data: Mutex::new(snapshot), ..Default::default() }
         }
-        fn write(&self, url: Option<&str>) -> Result<()> {
-            let mut data = self.0.lock().unwrap();
-            anyhow::ensure!(!data.1, "simulated Windows write failure");
-            data.0 = url.map(str::to_owned);
+    }
+
+    impl PacStore for Arc<SnapshotStore> {
+        fn summary(&self) -> Result<SysProxyState> { Ok(SysProxyState::default()) }
+        fn snapshot(&self) -> Result<PacSnapshot> { Ok(self.data.lock().unwrap().clone()) }
+
+        fn write(&self, scope: &str, key: &str, from: &PacSetting, to: &PacSetting) -> Result<()> {
+            let mut data = self.data.lock().unwrap();
+            anyhow::ensure!(scope == data.scope && data.settings.get(key) == Some(from), "simulated stale write");
+            anyhow::ensure!(!self.failures.lock().unwrap().contains(key), "simulated write failure");
+            data.settings.insert(key.to_owned(), to.clone());
             Ok(())
         }
     }
 
+    fn setting(url: &str, enabled: bool) -> PacSetting {
+        PacSetting { url: Some(url.to_owned()), enabled }
+    }
+
+    const OURS: &str = "http://127.0.0.1:17890/proxy.pac";
+
+    fn manager() -> (SysProxyManager, Arc<SnapshotStore>) {
+        let snapshot = PacSnapshot {
+            scope: "Automatic".into(),
+            settings: [
+                ("Ethernet".into(), setting("https://old.invalid/work", true)),
+                ("Wi-Fi".into(), setting("https://old.invalid/wifi", false)),
+                ("Disabled".into(), PacSetting::default()),
+            ].into(),
+            eligible: ["Ethernet".into(), "Wi-Fi".into()].into(),
+        };
+        let store = Arc::new(SnapshotStore::new(snapshot));
+        (SysProxyManager { store: Box::new(store.clone()), inner: Mutex::default() }, store)
+    }
+
+    #[test]
+    fn pac_snapshot_distinguishes_disabled_url_and_multiple_services() {
+        let (manager, store) = manager();
+        let original = store.snapshot().unwrap();
+        manager.enable_pac(OURS).unwrap();
+        let active = store.snapshot().unwrap();
+        assert_eq!(active.settings["Wi-Fi"], setting(OURS, true));
+        assert_eq!(active.settings["Ethernet"], setting(OURS, true));
+        assert_eq!(active.settings["Disabled"], PacSetting::default());
+        manager.disable_pac().unwrap();
+        assert_eq!(store.snapshot().unwrap().settings, original.settings);
+    }
+
+    #[test]
+    fn partial_enable_rolls_back_earlier_services() {
+        let (manager, store) = manager();
+        let original = store.snapshot().unwrap();
+        store.failures.lock().unwrap().insert("Wi-Fi".into());
+        assert!(manager.enable_pac(OURS).is_err());
+        assert!(!manager.is_managed_active());
+        assert_eq!(store.snapshot().unwrap().settings, original.settings);
+    }
+
     #[test]
     fn restore_preserves_external_changes_and_can_retry_failed_write() {
-        let store = Arc::new(Store::default());
-        let manager = SysProxyManager { store: Box::new(store.clone()), inner: Mutex::default() };
-        let original = "http://original.invalid/proxy.pac";
-        let external = "http://external.invalid/proxy.pac";
-        let ours = "http://127.0.0.1:17890/proxy.pac";
-        store.write(Some(original)).unwrap();
-        manager.disable_pac().unwrap();
-        assert_eq!(store.read().unwrap().pac_url.as_deref(), Some(original));
-        manager.enable_pac(ours).unwrap();
-        store.write(Some(external)).unwrap();
-        manager.disable_pac().unwrap();
-        assert_eq!(store.read().unwrap().pac_url.as_deref(), Some(external));
-        manager.enable_pac(ours).unwrap();
-        store.0.lock().unwrap().1 = true;
+        let (manager, store) = manager();
+        manager.enable_pac(OURS).unwrap();
+        let external = setting("https://external.invalid/pac", true);
+        store.data.lock().unwrap().settings.insert("Wi-Fi".into(), external.clone());
+        store.failures.lock().unwrap().insert("Ethernet".into());
         assert!(manager.disable_pac().is_err());
         assert!(manager.is_managed_active());
-        store.0.lock().unwrap().1 = false;
+        store.failures.lock().unwrap().clear();
+        let previous = manager.release_pac().unwrap().unwrap();
+        manager.resume_pac(OURS, &previous).unwrap();
+        assert_eq!(store.snapshot().unwrap().settings["Wi-Fi"], external);
+        assert_eq!(store.snapshot().unwrap().settings["Ethernet"], setting(OURS, true));
+    }
+
+    #[test]
+    fn release_in_another_location_keeps_ownership_for_retry() {
+        let (manager, store) = manager();
+        manager.enable_pac(OURS).unwrap();
+        store.data.lock().unwrap().scope = "Travel".into();
+        assert!(manager.disable_pac().is_err());
+        assert!(manager.is_managed_active());
+        store.data.lock().unwrap().scope = "Automatic".into();
         manager.disable_pac().unwrap();
-        assert_eq!(store.read().unwrap().pac_url.as_deref(), Some(external));
+        assert!(!manager.is_managed_active());
     }
 }
 
@@ -186,6 +327,7 @@ pub fn open_in_shell(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn read_windows_inet_settings() -> Result<SysProxyState> {
     #[cfg(windows)]
     {
@@ -197,6 +339,7 @@ fn read_windows_inet_settings() -> Result<SysProxyState> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn set_windows_pac_url(url: Option<&str>) -> Result<()> {
     #[cfg(windows)]
     {

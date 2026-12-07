@@ -43,7 +43,7 @@ use crate::proxy_http;
 use crate::proxy_transparent;
 use crate::router::{builtin_catalog, Router};
 use crate::stats::{ProxyStats, StatsSnapshot};
-use crate::sysproxy::{SysProxyManager, SysProxyState};
+use crate::sysproxy::{PacResume, SysProxyManager, SysProxyState};
 use crate::upstream::UpstreamEngine;
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
@@ -437,8 +437,8 @@ impl ProxyController {
         }
     }
 
-    async fn stop_locked(&self, runtime: &mut Option<RunningHandle>) -> Result<Option<Option<String>>> {
-        // A failed restore must not turn off a listener still referenced by Windows.
+    async fn stop_locked(&self, runtime: &mut Option<RunningHandle>) -> Result<Option<PacResume>> {
+        // A failed restore must not turn off a listener still referenced by the OS.
         let previous = self.sysproxy.release_pac().context("恢复系统 PAC 失败，代理未停止")?;
         let hosts_error = runtime.as_ref().and_then(|handle| {
             handle.hosts_guard.lock().unwrap().as_mut()?.restore_now().err()
@@ -516,7 +516,7 @@ impl ProxyController {
         self.resume_pac(previous, runtime)
     }
 
-    fn resume_pac(&self, previous: Option<Option<String>>, runtime: &Option<RunningHandle>) -> Result<()> {
+    fn resume_pac(&self, previous: Option<PacResume>, runtime: &Option<RunningHandle>) -> Result<()> {
         if let (Some(previous), Some(addr)) = (previous, runtime.as_ref().and_then(|h| h.addresses.forward)) {
             self.sysproxy.resume_pac(&format!("http://{addr}/proxy.pac"), &previous)?;
             self.notify_changed();
@@ -679,6 +679,11 @@ impl ProxyController {
         }
         self.notify_changed();
         Ok(())
+    }
+
+    pub(crate) fn report_system_error(&self, message: String) {
+        self.meta.write().unwrap().error = Some(message);
+        self.notify_changed();
     }
 
     pub fn is_sysproxy_pac_managed(&self) -> bool {

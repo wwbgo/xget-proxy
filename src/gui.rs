@@ -382,11 +382,13 @@ pub fn run_desktop_app(
                         }
                     });
                 } else if id == id_sysproxy {
-                    let snap = controller.snapshot();
-                    if let Err(e) = controller.set_sysproxy_pac(!snap.sysproxy_pac_managed) {
-                        error!(error = %e, "tray toggle system PAC failed");
-                        show_and_focus(&window);
-                    }
+                    let ctrl = controller.clone();
+                    rt.spawn_blocking(move || {
+                        if let Err(e) = ctrl.set_sysproxy_pac(!ctrl.is_sysproxy_pac_managed()) {
+                            error!(error = %e, "tray toggle system PAC failed");
+                            ctrl.report_system_error(format!("系统 PAC 设置失败：{e:#}"));
+                        }
+                    });
                 } else if id == id_copy_env {
                     let cmd = controller.ps_env_command();
                     if let Err(e) = sysproxy::copy_to_clipboard(&cmd) {

@@ -349,12 +349,14 @@ async fn handle_ui_request(req: Request<Incoming>, state: Arc<UiState>) -> Respo
                         return json_error(StatusCode::BAD_REQUEST, format!("bad request: {}", e))
                     }
                 };
-                match state.controller.set_sysproxy_pac(parsed.enabled) {
-                    Ok(()) => json_response(
+                let ctrl = state.controller.clone();
+                match tokio::task::spawn_blocking(move || ctrl.set_sysproxy_pac(parsed.enabled)).await {
+                    Ok(Ok(())) => json_response(
                         StatusCode::OK,
                         &serde_json::json!({ "ok": true, "state": state.controller.snapshot() }),
                     ),
-                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e)),
+                    Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join error: {e}")),
                 }
             }
             "/api/rewrite" => {

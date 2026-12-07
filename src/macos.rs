@@ -1,0 +1,65 @@
+use anyhow::{ensure, Context, Result};
+use std::process::{Command, Output};
+
+pub(crate) fn read_tool(program: &str, args: &[&str]) -> Result<String> {
+    let output = Command::new(program).args(args).env("LC_ALL", "C").output()
+        .with_context(|| format!("could not run {program}"))?;
+    checked_output(program, output)
+}
+
+fn checked_output(program: &str, output: Output) -> Result<String> {
+    let stdout = String::from_utf8(output.stdout).context("macOS tool returned non-UTF-8 output")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success() && !stdout.lines().any(|line| line.trim_start().starts_with("** Error:")),
+        "{program} failed ({}): {} {}", output.status, stdout.trim(), stderr.trim());
+    Ok(stdout)
+}
+
+fn authorize(script: &str, args: &[&str]) -> Result<String> {
+    let mut command = format!("LC_ALL=C /bin/sh -c {} sh", crate::shell_quote(script));
+    for arg in args {
+        command.push(' ');
+        command.push_str(&crate::shell_quote(arg));
+    }
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", "do shell script (item 1 of argv) with administrator privileges", "-e", "end run", "--", &command])
+        .output().context("could not request macOS administrator authorization")?;
+    checked_output("macOS administrator operation", output)
+}
+
+pub(crate) enum PacOperation<'a> {
+    Url(&'a str),
+    Enabled(bool),
+}
+
+pub(crate) fn change_pac(scope: &str, service: &str, expected: &str, action: PacOperation<'_>) -> Result<()> {
+    let (flag, value) = match action {
+        PacOperation::Url(url) => ("-setautoproxyurl", url),
+        PacOperation::Enabled(on) => ("-setautoproxystate", if on { "on" } else { "off" }),
+    };
+    // Recheck after the authorization prompt, not before it.
+    let script = r#"set -eu
+scope=$(/usr/sbin/networksetup -getcurrentlocation)
+state=$(/usr/sbin/networksetup -getautoproxyurl "$2")
+if [ "$scope" != "$1" ] || [ "$state" != "$3" ]; then
+    printf '%s\n' 'Network location or PAC changed externally' >&2
+    exit 1
+fi
+exec /usr/sbin/networksetup "$4" "$2" "$5"
+"#;
+    let args = [scope, service, expected.trim_end_matches('\n'), flag, value];
+    let mut direct = vec!["-c", script, "sh"];
+    direct.extend(args);
+    match read_tool("/bin/sh", &direct) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let detail = format!("{error:#}").to_ascii_lowercase();
+            if ["permission", "privilege", "authoriz", "administrator", "not permitted"]
+                .iter().any(|word| detail.contains(word)) {
+                authorize(script, &args).map(|_| ())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
