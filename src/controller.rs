@@ -112,6 +112,15 @@ pub struct ControllerSnapshot {
     pub last_proxy_enabled: bool,
 }
 
+async fn restore_hosts(guard: Arc<Mutex<Option<HostsGuard>>>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        match guard.lock().unwrap().as_mut() {
+            Some(guard) => guard.restore_now(),
+            None => Ok(()),
+        }
+    }).await.context("hosts restore worker failed")?
+}
+
 struct RunningHandle {
     addresses: BoundAddresses,
     shutdown_tx: watch::Sender<bool>,
@@ -341,7 +350,10 @@ impl ProxyController {
                 .clone()
                 .unwrap_or_else(default_hosts_path);
             let active_hosts = router.active_hosts();
-            match HostsGuard::install(hosts_path, &cfg.transparent.bind_ip, &active_hosts) {
+            let bind_ip = cfg.transparent.bind_ip.clone();
+            match tokio::task::spawn_blocking(move || {
+                HostsGuard::install(hosts_path, &bind_ip, &active_hosts)
+            }).await.context("hosts install worker failed")? {
                 Ok(g) => Some(g),
                 Err(e) => {
                     let msg = format!("写入系统 hosts 文件失败（需要管理员权限）: {:#}", e);
@@ -392,8 +404,8 @@ impl ProxyController {
 
             if let Err(e) = res {
                 error!(error = %e, "proxy server exited with error");
-                let hosts_detail = task_hosts_guard.lock().unwrap().as_mut()
-                    .and_then(|guard| guard.restore_now().err())
+                let hosts_detail = restore_hosts(task_hosts_guard).await
+                    .err()
                     .map(|e| format!("；恢复 hosts 失败：{e:#}"))
                     .unwrap_or_default();
                 if let Some(ctrl) = ctrl_weak.upgrade() {
@@ -442,9 +454,10 @@ impl ProxyController {
     async fn stop_locked(&self, runtime: &mut Option<RunningHandle>) -> Result<Option<PacResume>> {
         // A failed restore must not turn off a listener still referenced by the OS.
         let previous = self.sysproxy.release_pac().context("恢复系统 PAC 失败，代理未停止")?;
-        let hosts_error = runtime.as_ref().and_then(|handle| {
-            handle.hosts_guard.lock().unwrap().as_mut()?.restore_now().err()
-        });
+        let hosts_error = match runtime.as_ref() {
+            Some(handle) => restore_hosts(handle.hosts_guard.clone()).await.err(),
+            None => None,
+        };
         if let Some(e) = hosts_error {
             let mut message = format!("恢复 hosts 失败：{e:#}。解除文件占用或检查权限后，重试停止。");
             if runtime.as_ref().is_some_and(|h| !h.join_handle.is_finished()) {

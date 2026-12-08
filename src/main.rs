@@ -16,6 +16,13 @@ use tracing_subscriber::EnvFilter;
 use upstream::UpstreamEngine;
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = ca::linux_ca_helper()
+        .or_else(hosts::linux_hosts_helper)
+        .or_else(xget_proxy::linux::authorized_listener_helper)
+    {
+        return result;
+    }
     // Install rustls ring crypto provider globally before any TLS operations
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -121,8 +128,12 @@ fn handle_ca_command(cfg: &Config, action: CaCommand) -> Result<()> {
                 println!("  Cert file:         {} (exists)", cert_path.display());
                 println!("  SHA-256:           {}", ca.sha256_fingerprint());
                 for machine in [false, true] {
-                    println!("  {}: {}", ca::trust_store_name(machine),
-                        if ca::is_root_ca_installed(&cert_path, machine) { "INSTALLED" } else { "not installed" });
+                    let status = match ca::root_ca_status(&cert_path, machine) {
+                        Ok(true) => "INSTALLED".to_owned(),
+                        Ok(false) => "not installed".to_owned(),
+                        Err(error) => format!("could not verify: {error:#}"),
+                    };
+                    println!("  {}: {status}", ca::trust_store_name(machine));
                 }
             } else {
                 println!("  Status: not initialized (run `xget-proxy ca install`)");
@@ -315,7 +326,7 @@ async fn run_server(
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let tx_sig = shutdown_tx.clone();
+    let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel(1);
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -323,16 +334,18 @@ async fn run_server(
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         tokio::spawn(async move {
-            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
-            info!("received shutdown signal; restoring state");
-            let _ = tx_sig.send(true);
+            loop {
+                tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+                if signal_tx.is_closed() { break; }
+                let _ = signal_tx.try_send(());
+            }
         });
     }
     #[cfg(not(unix))]
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            info!("received Ctrl+C; restoring state");
-            let _ = tx_sig.send(true);
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if signal_tx.is_closed() { break; }
+            let _ = signal_tx.try_send(());
         }
     });
 
@@ -367,7 +380,7 @@ async fn run_server(
         );
     }
 
-    let res = match (mode_a, mode_b) {
+    let mut server = tokio::spawn(async move { match (mode_a, mode_b) {
         (Some((l_a, s_a)), Some(l_b)) => {
             let fut_a = proxy_http::serve_forward_proxy(l_a, s_a, shutdown_rx.clone());
             let fut_b = proxy_transparent::serve_transparent_proxy(l_b, engine, ca, shutdown_rx);
@@ -380,6 +393,25 @@ async fn run_server(
             proxy_transparent::serve_transparent_proxy(l_b, engine, ca, shutdown_rx).await
         }
         (None, None) => Ok(()),
+    }});
+    let res = loop {
+        tokio::select! {
+            result = &mut server => break result.context("proxy server task failed")?,
+            Some(()) = signal_rx.recv() => {
+                info!("received shutdown signal; restoring state");
+                let (guard, cleanup) = tokio::task::spawn_blocking(move || {
+                    let result = hosts_guard.as_mut().map_or(Ok(()), HostsGuard::restore_now);
+                    (hosts_guard, result)
+                }).await.context("hosts cleanup task failed")?;
+                hosts_guard = guard;
+                if let Err(error) = cleanup {
+                    warn!(error = %format_args!("{error:#}"), "Hosts cleanup failed; proxy remains running. Fix the issue and send another shutdown signal to retry.");
+                    continue;
+                }
+                let _ = shutdown_tx.send(true);
+                break server.await.context("proxy server task failed")?;
+            }
+        }
     };
 
     if let Some(ref mut guard) = hosts_guard {

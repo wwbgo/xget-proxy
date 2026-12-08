@@ -17,6 +17,8 @@ use tracing::{debug, warn};
 
 #[cfg(any(target_os = "macos", test))]
 mod darwin;
+#[cfg(target_os = "linux")]
+mod linux;
 
 pub const CA_CERT_FILENAME: &str = "ca.crt";
 pub const CA_KEY_FILENAME: &str = "ca.key";
@@ -75,7 +77,7 @@ impl CertAuthority {
         if cert_exists && key_exists {
             Self::load(dir)
         } else {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             anyhow::ensure!(!cert_exists && !key_exists,
                 "The local Root CA is incomplete. Restore the missing file, or remove the old trust before running ca init --force.");
             Self::generate_and_save(dir)
@@ -375,6 +377,8 @@ pub fn trust_store_name(machine: bool) -> &'static str {
         (true, _, true) => "Windows LocalMachine Trusted Root store",
         (_, true, false) => "macOS login keychain (user trust)",
         (_, true, true) => "macOS System keychain (admin trust)",
+        _ if cfg!(target_os = "linux") && machine => "Ubuntu system CA trust store",
+        _ if cfg!(target_os = "linux") => "Ubuntu user p11-kit trust store",
         _ => "OS trust store (not supported)",
     }
 }
@@ -382,7 +386,9 @@ pub fn trust_store_name(machine: bool) -> &'static str {
 pub fn install_root_ca(cert_path: &Path, machine: bool) -> Result<String> {
     #[cfg(target_os = "macos")]
     { darwin::install(cert_path, machine) }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    { linux::change(cert_path, machine, linux::Operation::Install).map(Option::unwrap_or_default) }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { install_windows_root_ca(cert_path, machine) }
 }
 
@@ -396,7 +402,15 @@ pub fn rotate_root_ca(dir: &Path) -> Result<CertAuthority> {
                 return Err(anyhow!("Existing Root CA has trust settings in {}. Run `{command}` before rotating it.", trust_store_name(machine)));
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        for machine in [false, true] {
+            if linux::installed(cert_path, machine, true)
+                .with_context(|| format!("Cannot verify existing Root CA trust in {}", trust_store_name(machine)))? {
+                let flag = if machine { " --machine" } else { "" };
+                return Err(anyhow!("Remove the existing trust in {} with `xget-proxy ca uninstall{flag}` before rotating", trust_store_name(machine)));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = cert_path;
         Ok(())
     })
@@ -413,15 +427,29 @@ fn rotate_ca_with_check(dir: &Path, check: impl FnOnce(&Path) -> Result<()>) -> 
 pub fn uninstall_root_ca(cert_path: &Path, machine: bool) -> Result<Option<String>> {
     #[cfg(target_os = "macos")]
     { darwin::uninstall(cert_path, machine) }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    { linux::change(cert_path, machine, linux::Operation::Remove) }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { let _ = cert_path; uninstall_windows_root_ca(machine).map(Some) }
 }
 
 pub fn is_root_ca_installed(cert_path: &Path, machine: bool) -> bool {
+    root_ca_status(cert_path, machine).unwrap_or(false)
+}
+
+pub fn root_ca_status(cert_path: &Path, machine: bool) -> Result<bool> {
     #[cfg(target_os = "macos")]
-    { darwin::installed(cert_path, machine).unwrap_or(false) }
-    #[cfg(not(target_os = "macos"))]
-    { let _ = cert_path; is_installed_in_windows_store(machine) }
+    { darwin::installed(cert_path, machine) }
+    #[cfg(target_os = "linux")]
+    { linux::installed(cert_path, machine, false) }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { let _ = cert_path; Ok(is_installed_in_windows_store(machine)) }
+}
+
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn linux_ca_helper() -> Option<Result<()>> {
+    linux::helper()
 }
 
 pub fn format_client_setup_hints(cert_path: &Path, proxy_addr: &str) -> String {
@@ -439,6 +467,8 @@ Use the OS trust store where your client supports it. Otherwise explicitly point
   export PIP_CERT={cert}
   export CURL_CA_BUNDLE={cert}
   export UV_NATIVE_TLS=true
+For Mode A (Forward Proxy), also set:
+  export HTTPS_PROXY={proxy} HTTP_PROXY={proxy} http_proxy={proxy}
 Or configure the system PAC at http://{proxy_addr}/proxy.pac
 "#);
     }

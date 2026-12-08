@@ -18,12 +18,13 @@ use tray_icon::{Icon as TrayIconData, TrayIconBuilder};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use wry::{WebContext, WebViewBuilder};
 
-#[derive(Debug, Clone)]
 enum UserEvent {
     #[cfg(not(target_os = "macos"))]
     TrayClick,
     MenuAction(MenuId),
-    RefreshTray,
+    RefreshTray(Box<crate::controller::ControllerSnapshot>),
+    #[cfg(target_os = "linux")]
+    QuitReady,
 }
 
 /// Visual status variant for the generated 32x32 RGBA window & tray icon.
@@ -165,6 +166,29 @@ pub fn run_desktop_app(
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let el_proxy = event_loop.create_proxy();
 
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (mut interrupt, mut terminate) = {
+            let _runtime = rt.enter();
+            (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?)
+        };
+        let controller = controller.clone();
+        let proxy = el_proxy.clone();
+        rt.spawn(async move {
+            loop {
+                tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+                match controller.shutdown_all().await {
+                    Ok(()) => {
+                        let _ = proxy.send_event(UserEvent::QuitReady);
+                        break;
+                    }
+                    Err(error) => error!(%error, "Could not restore system settings; GUI remains running"),
+                }
+            }
+        });
+    }
+
     // Forward tray clicks and menu actions into tao event loop
     #[cfg(not(target_os = "macos"))]
     {
@@ -191,6 +215,7 @@ pub fn run_desktop_app(
     {
         let proxy = el_proxy.clone();
         let mut rx = controller.subscribe_changes();
+        let controller = controller.clone();
         let mut stop_rx = ui_shutdown_tx.subscribe();
         rt.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -201,11 +226,13 @@ pub fn run_desktop_app(
                             break;
                         }
                     }
-                    _ = rx.changed() => {
-                        let _ = proxy.send_event(UserEvent::RefreshTray);
-                    }
-                    _ = ticker.tick() => {
-                        let _ = proxy.send_event(UserEvent::RefreshTray);
+                    _ = rx.changed() => {}
+                    _ = ticker.tick() => {}
+                }
+                let controller = controller.clone();
+                if let Ok(snapshot) = tokio::task::spawn_blocking(move || controller.snapshot()).await {
+                    if proxy.send_event(UserEvent::RefreshTray(Box::new(snapshot))).is_err() {
+                        break;
                     }
                 }
             }
@@ -271,9 +298,21 @@ pub fn run_desktop_app(
         .with_menu(Box::new(tray_menu.clone()))
         .with_tooltip(format_tooltip(&initial_snap))
         .with_icon(make_tray_icon(current_icon_state)?);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut tray_icon = Some(tray_builder.build()
         .map_err(|e| anyhow!("failed to create system tray icon: {}", e))?);
+    #[cfg(target_os = "linux")]
+    let mut tray_icon = match crate::linux::tray_host_available()
+        .and_then(|()| tray_builder.build().map_err(|e| anyhow!(e.to_string())))
+    {
+        Ok(tray) => Some(tray),
+        Err(error) => {
+            tracing::warn!(%error, "no desktop tray; keeping the configuration window available");
+            None
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let start_minimized = start_minimized && tray_icon.is_some();
     #[cfg(target_os = "macos")]
     let mut tray_icon = None;
     #[cfg(target_os = "macos")]
@@ -293,13 +332,26 @@ pub fn run_desktop_app(
     let _ = std::fs::create_dir_all(&webview_dir);
     let mut web_context = WebContext::new(Some(webview_dir));
     let initialization_script = ui_handle.initialization_script();
-    let _webview = WebViewBuilder::new_with_web_context(&mut web_context)
+    #[cfg(target_os = "linux")]
+    let initialization_script = format!(
+        "{initialization_script}\nwindow.__xgetTrayUnavailable = {};",
+        tray_icon.is_none(),
+    );
+    let webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_initialization_script(initialization_script)
         .with_navigation_handler(move |url| ui_handle.allows_navigation(&url))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_url(&ui_url)
-        .build(&window)
-        .map_err(|e| anyhow!("failed to initialize desktop webview: {}", e))?;
+        .with_url(&ui_url);
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let container = window.default_vbox().ok_or_else(|| anyhow!("missing GTK window container"))?;
+        webview_builder.build_gtk(container)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let webview = webview_builder.build(&window);
+    let _webview = webview.map_err(|e| anyhow!("failed to initialize desktop webview: {}", e))?;
 
     // Keep track of menu IDs
     let id_show = mi_show.id().clone();
@@ -317,6 +369,41 @@ pub fn run_desktop_app(
     let mut shut_down = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+
+        let quit = match &event {
+            #[cfg(target_os = "linux")]
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => tray_icon.is_none(),
+            Event::UserEvent(UserEvent::MenuAction(id)) => {
+                #[cfg(target_os = "macos")]
+                let app_quit = id == &app_quit_id;
+                #[cfg(not(target_os = "macos"))]
+                let app_quit = false;
+                id == &id_quit || app_quit
+            }
+            _ => false,
+        };
+        if quit {
+            #[cfg(target_os = "linux")]
+            {
+                let ctrl = controller.clone();
+                let proxy = el_proxy.clone();
+                rt.spawn(async move {
+                    if let Err(e) = ctrl.shutdown_all().await {
+                        error!(error = %e, "could not restore system settings before quitting");
+                    } else {
+                        let _ = proxy.send_event(UserEvent::QuitReady);
+                    }
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            shutdown_desktop(&rt, &controller, &ui_shutdown_tx, &window, || {
+                #[cfg(target_os = "macos")]
+                { shut_down = true; }
+                tray_icon.take();
+                *control_flow = ControlFlow::Exit;
+            });
+            return;
+        }
 
         match event {
             #[cfg(target_os = "macos")]
@@ -345,7 +432,6 @@ pub fn run_desktop_app(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Hide to bottom-right system tray instead of exiting
                 window.set_visible(false);
             }
             #[cfg(not(target_os = "macos"))]
@@ -356,8 +442,13 @@ pub fn run_desktop_app(
                     show_and_focus(&window);
                 }
             }
-            Event::UserEvent(UserEvent::RefreshTray) => {
-                let snap = controller.snapshot();
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(UserEvent::QuitReady) => {
+                tray_icon.take();
+                let _ = ui_shutdown_tx.send(true);
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::RefreshTray(snap)) => {
                 sync_tray_items(
                     &snap,
                     &tray_menu,
@@ -381,9 +472,6 @@ pub fn run_desktop_app(
                 }
             }
             Event::UserEvent(UserEvent::MenuAction(id)) => {
-                let quit = id == id_quit;
-                #[cfg(target_os = "macos")]
-                let quit = quit || id == app_quit_id;
                 if id == id_show {
                     if window.is_visible() && !window.is_minimized() {
                         window.set_visible(false);
@@ -438,25 +526,31 @@ pub fn run_desktop_app(
                     let dir = Config::default_data_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = sysproxy::open_in_shell(&dir);
-                } else if quit {
-                    match rt.block_on(controller.shutdown_all()) {
-                        Ok(()) => {
-                            #[cfg(target_os = "macos")]
-                            { shut_down = true; }
-                            tray_icon.take();
-                            let _ = ui_shutdown_tx.send(true);
-                            *control_flow = ControlFlow::Exit;
-                        }
-                        Err(e) => {
-                            error!(error = %e, "could not stop proxy before exiting");
-                            show_and_focus(&window);
-                        }
-                    }
                 }
             }
             _ => {}
         }
     });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn shutdown_desktop(
+    rt: &tokio::runtime::Runtime,
+    controller: &Arc<ProxyController>,
+    ui_shutdown_tx: &watch::Sender<bool>,
+    window: &Window,
+    on_success: impl FnOnce(),
+) {
+    match rt.block_on(controller.shutdown_all()) {
+        Ok(()) => {
+            let _ = ui_shutdown_tx.send(true);
+            on_success();
+        }
+        Err(e) => {
+            error!(error = %e, "could not stop proxy before exiting");
+            show_and_focus(window);
+        }
+    }
 }
 
 fn format_tooltip(snap: &crate::controller::ControllerSnapshot) -> String {

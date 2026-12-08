@@ -25,6 +25,19 @@
 - **透明代理**：运行 `./xget-proxy --hosts` 或在桌面版启用透明模式，按提示授权修改 `/etc/hosts`。默认使用 `127.0.0.1:80/443`；端口须空闲。普通启动不需要用 `sudo`。同一 hosts 文件只允许一个实例接管；强制退出后，确认没有其他实例在使用透明模式，再运行 `./xget-proxy hosts clean` 清理残留条目，并在“系统设置 → 网络 → 当前服务 → 详细信息 → 代理”中检查是否残留指向本机的 PAC。
 - **从源码构建**：在 Apple Silicon Mac 上运行 `bash scripts/package-macos.sh`，产物位于 `target/release-macos`。实机验收应覆盖 Finder 首次启动、CA 安装/卸载、PAC 恢复及 hosts 清理，并在各授权提示取消一次，确认旧设置不被覆盖。
 
+## Ubuntu Desktop（GNOME，x86-64）
+
+目标为 Ubuntu Desktop 24.04 LTS 及更新的 GNOME 桌面版。暂不支持 KDE、其他发行版或 ARM Linux。Ubuntu 产物会在对应版本通过发布验证后出现在 GitHub Releases。
+
+- **安装**：下载 `xget-proxy-<版本>-ubuntu-amd64.deb`，运行 `sudo apt install ./xget-proxy-<版本>-ubuntu-amd64.deb`，然后从应用菜单打开 xget-proxy，或运行 `xget-proxy-gui`。无托盘宿主时仍可使用配置窗口；关闭窗口会先清理代理设置。不要用 `sudo` 启动应用本身。
+- **便携版**：解压 `xget-proxy-<版本>-linux-amd64.tar.gz`，运行 `./xget-proxy` 或 `./xget-proxy-gui`。需要 GTK 3、WebKitGTK 4.1、Ayatana AppIndicator、libxdo 和 GNOME 运行工具；Ubuntu 软件包名见压缩包内的 `RUNTIME-DEPENDENCIES.txt`。如需复制到剪贴板，安装 `wl-clipboard`、`xclip` 或 `xsel`。
+- **校验**：下载两个产物和校验清单后运行 `sha256sum --check SHA256SUMS-linux-amd64.txt`；若只下载一个产物，将该文件的摘要与清单中的对应项比较。
+- **PAC**：先启动正向代理，再在界面启用系统 PAC。应用只修改当前 GNOME 会话的代理模式和 PAC URL。检测到其他程序改动这两项时，应用会停止写入；按界面提示恢复到接管前或应用写入的设置，再重试清理。GNOME 的设置接口不支持原子比较并写入，请避免在接管或清理过程中同时调整系统代理。
+- **Root CA**：`xget-proxy ca install` 仅使用可识别且可写的 p11-kit 用户信任库；Ubuntu 未配置该信任库时，运行 `xget-proxy ca env`，按客户端配置证书。安装 .deb 后也可显式运行 `xget-proxy ca install --machine` 并授权加入系统信任库；卸载使用相同范围的 `xget-proxy ca uninstall [--machine]`。并非所有浏览器或工具都会使用系统证书包。
+- **透明模式**：安装 .deb 后用 `xget-proxy --hosts`，默认绑定 `127.0.0.1:80/443`。需要时按提示授权绑定低端口及修改 `/etc/hosts`。拒绝授权不会覆盖 hosts。正常退出、SIGINT 或 SIGTERM 会尝试先还原 hosts；失败时代理继续运行，修复后可重试。自定义 hosts 文件不走提权助手。
+- **卸载**：先停止代理、清理托管 PAC 和 hosts，并卸载已信任的证书，再运行 `sudo apt remove xget-proxy`。包的安装和卸载不会替用户改动信任库、hosts 或用户配置。
+- **源码构建**：安装 `pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev gsettings-desktop-schemas desktop-file-utils`，使用 Rust 1.99.0 运行 `bash scripts/package-linux.sh`。
+
 ## Windows 快速开始
 
 ### 1. 安装
@@ -132,4 +145,4 @@ min_interval_ms = 0
 
 本地安装 Inno Setup 并将 `ISCC.exe` 加入 `PATH` 后，运行 `pwsh -File scripts/package-windows.ps1`。产物位于 `target/release-installer`。
 
-推送与 `Cargo.toml` 版本一致的 `v<版本>` 标签后，GitHub Actions 会分别测试并构建 Windows x64 安装包、macOS Apple Silicon 桌面 DMG 和 CLI 压缩包，通过验证后将产物和各平台的 SHA-256 校验文件一起发布。
+推送与 `Cargo.toml` 版本一致的 `v<版本>` 标签后，GitHub Actions 会分别测试并构建 Windows x64 安装包、macOS Apple Silicon 桌面 DMG 和 CLI 压缩包，以及 Ubuntu amd64 .deb 和便携包，通过验证后将产物和各平台的 SHA-256 校验文件一起发布。

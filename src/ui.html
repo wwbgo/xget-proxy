@@ -517,6 +517,9 @@
 <div id="toast" class="toast" role="alert"></div>
 
 <script>
+if (window.__xgetTrayUnavailable === true) {
+  document.querySelector('.footer-tip').textContent = '系统托盘不可用；关闭此窗口将退出 xget-proxy。';
+}
 const DEFAULT_PLATFORMS = ["gh","gh-raw","gist","gl","hf","pypi","pypi-files","npm","crates","golang"];
 
 let latestState = null;

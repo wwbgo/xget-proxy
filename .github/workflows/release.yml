@@ -113,8 +113,42 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build and smoke dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev gsettings-desktop-schemas desktop-file-utils
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup override set 1.99.0
+      - name: Test Ubuntu
+        run: |
+          cargo test --locked --all-targets --target x86_64-unknown-linux-gnu
+          bash scripts/test-linux-checksums.sh
+          bash scripts/test-linux-package.sh
+      - name: Package Ubuntu
+        run: bash scripts/package-linux.sh "$GITHUB_REF_NAME"
+      - name: Install and remove package on clean Ubuntu
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/smoke-linux-install.sh "target/release-linux/xget-proxy-$version-ubuntu-amd64.deb" "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-amd64
+          path: |
+            target/release-linux/*.deb
+            target/release-linux/*.tar.gz
+            target/release-linux/SHA256SUMS-linux-amd64.txt
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
-    needs: [build, build-macos]
+    needs: [build, build-macos, build-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -131,6 +165,10 @@ jobs:
         with:
           name: macos-arm64
           path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-amd64
+          path: release
 
       - name: Publish GitHub Release
         shell: bash
@@ -145,9 +183,13 @@ jobs:
           mac_dmg="xget-proxy-${TAG#v}-macos-arm64.dmg"
           mac_cli="xget-proxy-${TAG#v}-macos-arm64-cli.tar.gz"
           mac_sums=SHA256SUMS-macos-arm64.txt
-          assets=("$setup" SHA256SUMS.txt "$mac_dmg" "$mac_cli" "$mac_sums")
+          linux_deb="xget-proxy-${TAG#v}-ubuntu-amd64.deb"
+          linux_archive="xget-proxy-${TAG#v}-linux-amd64.tar.gz"
+          linux_sums=SHA256SUMS-linux-amd64.txt
+          assets=("$setup" SHA256SUMS.txt "$mac_dmg" "$mac_cli" "$mac_sums" "$linux_deb" "$linux_archive" "$linux_sums")
           sha256sum --check SHA256SUMS.txt
           bash ../scripts/verify-macos-checksums.sh . "${TAG#v}"
+          bash ../scripts/verify-linux-checksums.sh . "${TAG#v}"
           for asset in "${assets[@]}"; do test -s "$asset"; done
           release_fields='isDraft,assets'
           if ! state=$(gh release view "$TAG" --json "$release_fields"); then

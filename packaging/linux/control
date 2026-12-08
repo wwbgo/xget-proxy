@@ -1,0 +1,12 @@
+Package: xget-proxy
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: xget-proxy maintainers <wwbgo@users.noreply.github.com>
+Depends: libc6 (>= 2.39), libgcc-s1, libgtk-3-0t64, libwebkit2gtk-4.1-0, libayatana-appindicator3-1, libxdo3, libglib2.0-bin, gsettings-desktop-schemas, xdg-utils, dbus-user-session, ca-certificates, p11-kit, pkexec
+Recommends: wl-clipboard | xclip | xsel
+Homepage: https://github.com/wwbgo/xget-proxy
+Description: Local Xget proxy and GNOME desktop configuration window
+ Provides the command-line proxy, desktop application and opt-in GNOME
+ proxy settings support.

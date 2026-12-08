@@ -1,0 +1,8 @@
+Ubuntu Desktop GNOME 24.04 LTS and newer (x86-64 only).
+
+Runtime: libgtk-3-0t64 libwebkit2gtk-4.1-0 libayatana-appindicator3-1
+libxdo3 libglib2.0-bin gsettings-desktop-schemas xdg-utils dbus-user-session
+ca-certificates p11-kit. For clipboard: wl-clipboard, xclip, or xsel.
+
+The portable archive does not install the privileged helper. Use the .deb
+and pkexec for system CA changes, /etc/hosts updates and authorized low ports.

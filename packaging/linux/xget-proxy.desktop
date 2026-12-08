@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=xget-proxy
+Comment=Configure the local Xget proxy
+Exec=/usr/bin/xget-proxy-gui
+Icon=xget-proxy
+Terminal=false
+Categories=Network;

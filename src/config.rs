@@ -147,7 +147,7 @@ impl Default for TransparentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            bind_ip: if cfg!(target_os = "macos") { "127.0.0.1" } else { "127.0.0.2" }.into(),
+            bind_ip: if cfg!(any(target_os = "macos", target_os = "linux")) { "127.0.0.1" } else { "127.0.0.2" }.into(),
             https_port: 443,
             http_port: 80,
             manage_hosts: true,

@@ -20,7 +20,7 @@ fn pac(output: &str) -> Result<PacSetting> {
         Some("No") => false,
         _ => anyhow::bail!("Unrecognized networksetup PAC state"),
     };
-    Ok(PacSetting { url: (!matches!(url, "" | "(null)")).then(|| url.to_owned()), enabled })
+    Ok(PacSetting { url: (!matches!(url, "" | "(null)")).then(|| url.to_owned()), enabled, manual: false })
 }
 
 #[cfg(target_os = "macos")]
@@ -77,7 +77,7 @@ mod platform {
         }
 
         fn intermediate(&self, from: &PacSetting, to: &PacSetting) -> Option<PacSetting> {
-            (from.url != to.url && !to.enabled).then(|| PacSetting { url: to.url.clone(), enabled: true })
+            (from.url != to.url && !to.enabled).then(|| PacSetting { url: to.url.clone(), enabled: true, manual: false })
         }
 
         fn write(&self, scope: &str, service: &str, from: &PacSetting, to: &PacSetting) -> Result<()> {
@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn disabled_pac_still_has_its_configured_url() {
         assert_eq!(pac("URL: https://old.invalid/proxy.pac\nEnabled: No\n").unwrap(),
-            PacSetting { url: Some("https://old.invalid/proxy.pac".into()), enabled: false });
+            PacSetting { url: Some("https://old.invalid/proxy.pac".into()), enabled: false, manual: false });
         assert_eq!(pac("URL: (null)\nEnabled: No\n").unwrap(), PacSetting::default());
         assert!(pac("URL: proxy.pac\nEnabled: ?").is_err());
     }

@@ -9,6 +9,8 @@ mod macos;
 pub mod gui;
 pub mod history;
 pub mod hosts;
+#[cfg(any(target_os = "linux", test))]
+pub mod linux;
 pub mod proxy_http;
 pub mod proxy_transparent;
 pub mod router;

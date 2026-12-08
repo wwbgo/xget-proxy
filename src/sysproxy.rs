@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 #[cfg(any(target_os = "macos", test))]
 mod darwin;
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SysProxyState {
@@ -18,6 +20,7 @@ pub struct SysProxyState {
 struct PacSetting {
     url: Option<String>,
     enabled: bool,
+    manual: bool,
 }
 
 #[derive(Clone, Default)]
@@ -31,19 +34,20 @@ trait PacStore: Send + Sync {
     fn summary(&self) -> Result<SysProxyState>;
     fn snapshot(&self) -> Result<PacSnapshot>;
     fn write(&self, scope: &str, key: &str, from: &PacSetting, to: &PacSetting) -> Result<()>;
+    fn keep_external_change_pending(&self) -> bool { false }
     fn intermediate(&self, _from: &PacSetting, _to: &PacSetting) -> Option<PacSetting> { None }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 struct SinglePacStore;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl PacStore for SinglePacStore {
     fn summary(&self) -> Result<SysProxyState> { read_windows_inet_settings() }
 
     fn snapshot(&self) -> Result<PacSnapshot> {
         let url = self.summary()?.pac_url;
         Ok(PacSnapshot {
-            settings: [(String::new(), PacSetting { enabled: url.is_some(), url })].into(),
+            settings: [(String::new(), PacSetting { enabled: url.is_some(), url, manual: false })].into(),
             eligible: [String::new()].into(),
             ..Default::default()
         })
@@ -66,7 +70,9 @@ impl Default for SysProxyManager {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
         let store = Box::new(darwin::MacPacStore);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let store = Box::new(linux::GnomePacStore);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let store = Box::new(SinglePacStore);
         Self { store, inner: Mutex::default() }
     }
@@ -113,6 +119,11 @@ impl SysProxyManager {
         if !state.services.is_empty() {
             anyhow::ensure!(current.scope == state.scope,
                 "Restore the previous network location before retrying PAC cleanup");
+            if self.store.keep_external_change_pending() {
+                anyhow::ensure!(state.services.iter().all(|(key, owned)| current.settings.get(key)
+                    .is_some_and(|setting| setting == &owned.previous || owned.written.contains(setting))),
+                    "System PAC changed externally; restore those settings before retrying cleanup");
+            }
             state.services.retain(|key, owned| current.settings.get(key)
                 .is_some_and(|setting| setting != &owned.previous && owned.written.contains(setting)));
         }
@@ -125,7 +136,7 @@ impl SysProxyManager {
             current.eligible.clone()
         };
         anyhow::ensure!(!keys.is_empty(), "No enabled network services for system PAC");
-        let target = PacSetting { url: Some(url.to_owned()), enabled: true };
+        let target = PacSetting { url: Some(url.to_owned()), enabled: true, manual: false };
         for key in &keys {
             match state.services.get(key) {
                 Some(owned) => anyhow::ensure!(owned.target == target && current.settings.get(key) == Some(&target),
@@ -178,7 +189,14 @@ impl SysProxyManager {
                 // The service was deleted, and cannot use the PAC anymore.
                 return false;
             };
-            if setting == &owned.previous || !owned.written.contains(setting) {
+            if setting == &owned.previous {
+                return false;
+            }
+            if !owned.written.contains(setting) {
+                if self.store.keep_external_change_pending() {
+                    errors.push(format!("{key:?}: System PAC changed externally; no settings were overwritten"));
+                    return true;
+                }
                 return false;
             }
             let intermediate = self.store.intermediate(setting, &owned.previous);
@@ -240,7 +258,7 @@ mod pac_tests {
     }
 
     fn setting(url: &str, enabled: bool) -> PacSetting {
-        PacSetting { url: Some(url.to_owned()), enabled }
+        PacSetting { url: Some(url.to_owned()), enabled, manual: false }
     }
 
     const OURS: &str = "http://127.0.0.1:17890/proxy.pac";
@@ -369,7 +387,11 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
         anyhow::ensure!(status.success(), "pbcopy failed: {status}");
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::copy_to_clipboard(text)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = text;
         Err(anyhow!("clipboard helper is unavailable on this OS"))
@@ -391,14 +413,18 @@ pub fn open_in_shell(path: &Path) -> Result<()> {
         std::process::Command::new("/usr/bin/open").arg(std::path::absolute(path)?).spawn()?;
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::open_in_shell(path)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = path;
         Err(anyhow!("open_in_shell is unavailable on this OS"))
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_windows_inet_settings() -> Result<SysProxyState> {
     #[cfg(windows)]
     {
@@ -410,7 +436,7 @@ fn read_windows_inet_settings() -> Result<SysProxyState> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn set_windows_pac_url(url: Option<&str>) -> Result<()> {
     #[cfg(windows)]
     {

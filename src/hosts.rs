@@ -8,6 +8,14 @@ use tracing::{info, warn};
 
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn linux_hosts_helper() -> Option<Result<()>> {
+    linux::helper()
+}
 
 const BEGIN_MARKER: &str = "# >>> xget-proxy (managed, do not edit) >>>";
 const END_MARKER: &str = "# <<< xget-proxy <<<";
@@ -110,6 +118,10 @@ pub fn clean_hosts_file(path: &Path) -> Result<bool> {
 
 fn write_hosts(path: &Path, expected: &str, updated: &str) -> Result<()> {
     if expected == updated { return Ok(()); }
+    #[cfg(target_os = "linux")]
+    if path == Path::new("/etc/hosts") {
+        return linux::replace_system_hosts(expected, updated);
+    }
     #[cfg(target_os = "macos")]
     if path == Path::new("/etc/hosts") || path == Path::new("/private/etc/hosts") {
         // Darwin replaces the inode atomically. Hold an advisory lock on the
@@ -129,6 +141,12 @@ fn write_hosts(path: &Path, expected: &str, updated: &str) -> Result<()> {
     file.rewind()?;
     file.write_all(updated.as_bytes())?;
     file.set_len(updated.len().try_into()?)?;
+    // Release the Linux flock explicitly; another thread may have forked
+    // while this descriptor was open, before the child's close-on-exec.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = file.unlock() {
+        warn!(%error, "could not explicitly release hosts lock");
+    }
     drop(file);
     flush_dns_cache();
     Ok(())

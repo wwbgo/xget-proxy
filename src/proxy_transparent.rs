@@ -30,6 +30,21 @@ pub(crate) async fn bind_mode_b(endpoint: SocketAddr) -> std::io::Result<TcpList
     if endpoint.ip().is_loopback() && (1..1024).contains(&endpoint.port()) {
         return bind_macos_loopback_interface(endpoint);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Error, ErrorKind};
+        match TcpListener::bind(endpoint).await {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied && endpoint.ip().is_loopback()
+                && (1..1024).contains(&endpoint.port()) => {
+                let listener = tokio::task::spawn_blocking(move || crate::linux::listener::bind(endpoint))
+                    .await.map_err(Error::other)?
+                    .map_err(|error| Error::new(ErrorKind::PermissionDenied, format!("{error:#}")))?;
+                TcpListener::from_std(listener)
+            }
+            result => result,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     TcpListener::bind(endpoint).await
 }
 
@@ -84,7 +99,8 @@ pub async fn bind_transparent_proxy(cfg: &TransparentConfig) -> Result<Transpare
                 let a = SocketAddr::new(ip, l.local_addr()?.port());
                 (Some(l), Some(a))
             }
-            Err(e) if cfg!(target_os = "macos") => {
+            Err(e) if cfg!(target_os = "macos")
+                || (cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::PermissionDenied) => {
                 return Err(e).context(format!("failed to bind Mode B HTTP on {http_bind}; choose an available loopback port or disable plain HTTP"));
             }
             Err(e) => {
