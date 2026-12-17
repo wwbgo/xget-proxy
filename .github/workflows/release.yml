@@ -69,6 +69,26 @@ jobs:
               if ((& (Join-Path $dir 'xget-proxy.exe') --version) -cne "xget-proxy $version") {
                   throw 'Installed CLI version mismatch.'
               }
+              $running = Start-Process -FilePath (Join-Path $dir 'xget-proxy.exe') -ArgumentList @('--listen', '127.0.0.1:0') -WindowStyle Hidden -PassThru
+              try {
+                  Start-Sleep -Seconds 1
+                  if ($running.HasExited) {
+                      throw 'Expected smoke xget-proxy.exe to remain running before upgrade.'
+                  }
+                  $upgrade = Start-Process -FilePath $setup.Path -ArgumentList ($silent + "/DIR=`"$dir`"") -PassThru -Wait
+                  if ($upgrade.ExitCode -ne 0) {
+                      throw "Upgrade over running instance exited with $($upgrade.ExitCode)"
+                  }
+                  $running.Refresh()
+                  if (!$running.HasExited) {
+                      throw 'Installer did not terminate running xget-proxy.exe.'
+                  }
+              } finally {
+                  $running.Refresh()
+                  if (!$running.HasExited) {
+                      Stop-Process -Id $running.Id -Force -ErrorAction SilentlyContinue
+                  }
+              }
           } finally {
               $uninstaller = Get-ChildItem -LiteralPath $dir -Filter 'unins*.exe' -File | Select-Object -First 1
               if (!$uninstaller) { throw 'Uninstaller missing.' }

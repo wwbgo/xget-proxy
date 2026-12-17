@@ -25,6 +25,8 @@ enum UserEvent {
     RefreshTray(Box<crate::controller::ControllerSnapshot>),
     #[cfg(target_os = "linux")]
     QuitReady,
+    #[cfg(windows)]
+    ExternalQuit,
 }
 
 /// Visual status variant for the generated 32x32 RGBA window & tray icon.
@@ -188,6 +190,9 @@ pub fn run_desktop_app(
             }
         });
     }
+
+    #[cfg(windows)]
+    win_shutdown::spawn_watcher(&rt, el_proxy.clone(), ui_shutdown_tx.subscribe());
 
     // Forward tray clicks and menu actions into tao event loop
     #[cfg(not(target_os = "macos"))]
@@ -373,6 +378,8 @@ pub fn run_desktop_app(
         let quit = match &event {
             #[cfg(target_os = "linux")]
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => tray_icon.is_none(),
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::ExternalQuit) => true,
             Event::UserEvent(UserEvent::MenuAction(id)) => {
                 #[cfg(target_os = "macos")]
                 let app_quit = id == &app_quit_id;
@@ -633,6 +640,207 @@ fn sync_tray_items(
     });
 }
 
+#[cfg(windows)]
+mod win_shutdown {
+    use super::UserEvent;
+    use anyhow::{anyhow, Result};
+    use std::ffi::OsStr;
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use std::sync::Arc;
+    use tao::event_loop::EventLoopProxy;
+    use tokio::sync::watch;
+    use tracing::{info, warn};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
+        WaitForMultipleObjects, INFINITE,
+    };
+
+    pub(super) const SHUTDOWN_EVENT_NAME: &str = "Local\\xget-proxy-gui-shutdown";
+
+    /// RAII wrapper around a Win32 Event HANDLE so shared ownership via `Arc`
+    /// prevents use-after-close races and handle leaks across threads.
+    pub(super) struct OwnedEvent(HANDLE);
+
+    // SAFETY: Win32 Event handles are kernel synchronization objects safe to
+    // wait on, signal, and close from any thread.
+    unsafe impl Send for OwnedEvent {}
+    unsafe impl Sync for OwnedEvent {}
+
+    impl OwnedEvent {
+        pub(super) fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        OsStr::new(value).encode_wide().chain(once(0)).collect()
+    }
+
+    fn current_user_sid_string() -> Result<String> {
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return Err(anyhow!("OpenProcessToken(TOKEN_QUERY) failed"));
+            }
+            let result = (|| {
+                let mut needed = 0u32;
+                let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+                if needed == 0 {
+                    return Err(anyhow!("GetTokenInformation returned empty size"));
+                }
+                let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+                let mut buf = vec![0usize; word_count];
+                if GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                ) == 0
+                {
+                    return Err(anyhow!("GetTokenInformation(TokenUser) failed"));
+                }
+                let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                let mut sid_ptr = null_mut();
+                if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+                    return Err(anyhow!("ConvertSidToStringSidW failed"));
+                }
+                let mut len = 0usize;
+                while *sid_ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+                LocalFree(sid_ptr.cast());
+                Ok(sid)
+            })();
+            CloseHandle(token);
+            result
+        }
+    }
+
+    /// Create a session-local manual-reset Win32 Event that the current user's
+    /// Medium-integrity installer can signal to request a clean shutdown of an
+    /// elevated `xget-proxy-gui.exe` without triggering UAC or leaving stale PAC/hosts.
+    pub(super) fn create_named_shutdown_event(name: &str) -> Result<OwnedEvent> {
+        let sid = current_user_sid_string()?;
+        // Grant SYNCHRONIZE | EVENT_MODIFY_STATE (0x00100002) to current user SID,
+        // full access to Administrators & SYSTEM, and Medium mandatory label so
+        // same-user Medium-integrity installers can signal while Low-integrity sandboxes cannot.
+        let sddl = format!(
+            "D:(A;;0x00100002;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NW;;;ME)"
+        );
+        let sddl_w = wide(&sddl);
+        let name_w = wide(name);
+        unsafe {
+            let mut sd = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == 0
+            {
+                return Err(anyhow!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed"
+                ));
+            }
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let handle = CreateEventW(&sa, 1, 0, name_w.as_ptr());
+            LocalFree(sd);
+            if handle.is_null() {
+                return Err(anyhow!("CreateEventW failed"));
+            }
+            let _ = ResetEvent(handle);
+            Ok(OwnedEvent(handle))
+        }
+    }
+
+    pub(super) fn spawn_watcher(
+        rt: &tokio::runtime::Runtime,
+        proxy: EventLoopProxy<UserEvent>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let ext_event = match create_named_shutdown_event(SHUTDOWN_EVENT_NAME) {
+            Ok(h) => Arc::new(h),
+            Err(e) => {
+                warn!(error = %e, "failed to create Windows external shutdown event");
+                return;
+            }
+        };
+        let stop_handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if stop_handle.is_null() {
+            return;
+        }
+        let stop_event = Arc::new(OwnedEvent(stop_handle));
+
+        let thread_ext = ext_event.clone();
+        let thread_stop = stop_event.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("xget-win-shutdown-watcher".into())
+            .spawn(move || {
+                let handles = [thread_ext.raw(), thread_stop.raw()];
+                loop {
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if wait == WAIT_OBJECT_0 {
+                        unsafe {
+                            let _ = ResetEvent(thread_ext.raw());
+                        }
+                        info!("received Windows external shutdown signal; exiting cleanly");
+                        if proxy.send_event(UserEvent::ExternalQuit).is_err() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            })
+        {
+            warn!(error = %e, "failed to spawn Windows external shutdown watcher thread");
+            return;
+        }
+
+        rt.spawn(async move {
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            unsafe {
+                let _ = SetEvent(stop_event.raw());
+            }
+        });
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -640,6 +848,24 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetMenuItemCount, GetMenuStringW, HMENU, MF_BYPOSITION,
     };
+
+    #[test]
+    fn windows_shutdown_event_can_be_opened_and_signaled() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+        };
+        let name = format!("Local\\xget-proxy-test-shutdown-{:032x}", rand::random::<u128>());
+        let server_event = win_shutdown::create_named_shutdown_event(&name).unwrap();
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let client_handle = OpenEventW(EVENT_MODIFY_STATE, 0, wide_name.as_ptr());
+            assert!(!client_handle.is_null(), "OpenEventW should succeed for current user");
+            assert_ne!(SetEvent(client_handle), 0);
+            assert_eq!(WaitForSingleObject(server_event.raw(), 1000), WAIT_OBJECT_0);
+            CloseHandle(client_handle);
+        }
+    }
 
     #[tokio::test]
     async fn native_tray_only_shows_restart_while_the_proxy_runs() {
