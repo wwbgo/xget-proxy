@@ -388,9 +388,15 @@ impl ProxyController {
         let join_handle = tokio::spawn(async move {
             let res = match (mode_a, mode_b) {
                 (Some((l_a, s_a)), Some(l_b)) => {
+                    let mode_a_crl = vec![ca::crl_url_for_addr(s_a.bound_addr)];
                     let fut_a = proxy_http::serve_forward_proxy(l_a, s_a, shutdown_rx.clone());
-                    let fut_b =
-                        proxy_transparent::serve_transparent_proxy(l_b, engine, ca, shutdown_rx);
+                    let fut_b = proxy_transparent::serve_transparent_proxy_with_crl(
+                        l_b,
+                        engine,
+                        ca,
+                        mode_a_crl,
+                        shutdown_rx,
+                    );
                     tokio::try_join!(fut_a, fut_b).map(|_| ())
                 }
                 (Some((l_a, s_a)), None) => {

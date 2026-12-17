@@ -354,3 +354,371 @@ async fn mode_a_passthrough_does_not_mitm_non_xget_hosts() {
     let _ = handle_a.await;
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn extract_ascii_urls(der: &[u8]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut i = 0;
+    while i + 2 < der.len() {
+        // RFC 5280 GeneralName uniformResourceIdentifier [6] IMPLICIT IA5String (tag 0x86)
+        if der[i] == 0x86 && der[i + 1] < 128 {
+            let len = der[i + 1] as usize;
+            if i + 2 + len <= der.len() {
+                if let Ok(s) = std::str::from_utf8(&der[i + 2..i + 2 + len]) {
+                    if s.starts_with("http://") && s.ends_with("/ca.crl") {
+                        urls.push(s.to_string());
+                        i += 2 + len;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    urls
+}
+
+async fn fetch_peer_leaf_der_via_mode_a(
+    proxy_addr: std::net::SocketAddr,
+    host: &str,
+    ca_pem: &str,
+) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 256];
+    loop {
+        let n = tcp.read(&mut tmp).await.unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(ca_pem)) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let connector = tokio_rustls::TlsConnector::from(cfg);
+    let server_name = rustls_pki_types::ServerName::try_from(host.to_string()).unwrap();
+    let tls = connector.connect(server_name, tcp).await.unwrap();
+    tls.get_ref().1.peer_certificates().unwrap()[0].as_ref().to_vec()
+}
+
+async fn fetch_peer_leaf_der_direct(
+    https_addr: std::net::SocketAddr,
+    host: &str,
+    ca_pem: &str,
+) -> Vec<u8> {
+    let tcp = tokio::net::TcpStream::connect(https_addr).await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(ca_pem)) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let connector = tokio_rustls::TlsConnector::from(cfg);
+    let server_name = rustls_pki_types::ServerName::try_from(host.to_string()).unwrap();
+    let tls = connector.connect(server_name, tcp).await.unwrap();
+    tls.get_ref().1.peer_certificates().unwrap()[0].as_ref().to_vec()
+}
+
+#[tokio::test]
+async fn mode_a_and_mode_b_serve_reachable_crl_and_embed_cdp() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (mock_xget, _) = start_mock_xget(None, "crl-check").await;
+    let dir = std::env::temp_dir().join(format!("xget-crl-e2e-{:032x}", rand::random::<u128>()));
+    let ca = Arc::new(CertAuthority::generate_and_save(&dir).unwrap());
+    let xget_cfg = XgetConfig {
+        nodes: vec![mock_xget],
+        min_interval_ms: 0,
+        ..XgetConfig::default()
+    };
+    let router = Arc::new(Router::from_config(&RoutingConfig::default(), &xget_cfg.nodes));
+    let engine = Arc::new(UpstreamEngine::new(xget_cfg, router, Arc::new(ProxyStats::default())).unwrap());
+    let (tx, rx) = watch::channel(false);
+
+    // Mode A
+    let (listener_a, state_a) = bind_forward_proxy(
+        ForwardProxyConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        engine.clone(),
+        ca.clone(),
+    )
+    .await
+    .unwrap();
+    let proxy_a_addr = state_a.bound_addr;
+    let handle_a = tokio::spawn(serve_forward_proxy(listener_a, state_a, rx.clone()));
+
+    let direct = reqwest::Client::builder().no_proxy().build().unwrap();
+    let expected_crl = ca.crl_der().unwrap();
+
+    // Origin-form GET & HEAD on Mode A /ca.crl
+    let get_resp = direct
+        .get(format!("http://{proxy_a_addr}/ca.crl"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(
+        get_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+        "application/pkix-crl"
+    );
+    assert_eq!(get_resp.bytes().await.unwrap(), expected_crl);
+
+    let head_resp = direct
+        .head(format!("http://{proxy_a_addr}/ca.crl"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        head_resp.headers().get("content-length").unwrap().to_str().unwrap(),
+        expected_crl.len().to_string()
+    );
+
+    // Non-GET/HEAD on /ca.crl must return 405 Method Not Allowed with Allow header
+    let post_resp = direct
+        .post(format!("http://{proxy_a_addr}/ca.crl"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        post_resp.headers().get("allow").unwrap().to_str().unwrap(),
+        "GET, HEAD"
+    );
+
+    // Proxy-form GET http://<proxy_a_addr>/ca.crl sent through Mode A itself must not loop
+    let via_proxy = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{proxy_a_addr}")).unwrap())
+        .build()
+        .unwrap();
+    let proxied_crl = via_proxy
+        .get(format!("http://{proxy_a_addr}/ca.crl"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied_crl.status(), StatusCode::OK);
+    assert_eq!(proxied_crl.bytes().await.unwrap(), expected_crl);
+
+    // Mode A leaf cert embeds http://<proxy_a_addr>/ca.crl
+    let mode_a_leaf = fetch_peer_leaf_der_via_mode_a(proxy_a_addr, "github.com", ca.ca_cert_pem()).await;
+    let mode_a_cdps = extract_ascii_urls(&mode_a_leaf);
+    assert_eq!(mode_a_cdps, vec![format!("http://{proxy_a_addr}/ca.crl")]);
+
+    // Mode B with its own HTTP listener: serves /ca.crl for loopback Host, forwards github.com/ca.crl
+    let https_b1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_b1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_b1_addr = https_b1.local_addr().unwrap();
+    let http_b1_addr = http_b1.local_addr().unwrap();
+    let handle_b1 = tokio::spawn(serve_transparent_proxy(
+        xget_proxy::proxy_transparent::TransparentListeners {
+            https_listener: https_b1,
+            https_addr: https_b1_addr,
+            http_listener: Some(http_b1),
+            http_addr: Some(http_b1_addr),
+        },
+        engine.clone(),
+        ca.clone(),
+        rx.clone(),
+    ));
+
+    let b1_crl = direct
+        .get(format!("http://{http_b1_addr}/ca.crl"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b1_crl.status(), StatusCode::OK);
+    assert_eq!(b1_crl.bytes().await.unwrap(), expected_crl);
+
+    // github.com/ca.crl on Mode B HTTP must still be proxied to Xget, not hijacked
+    let gh_crl = direct
+        .get(format!("http://{http_b1_addr}/ca.crl"))
+        .header("host", "github.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gh_crl.status(), StatusCode::OK);
+    assert!(gh_crl.text().await.unwrap().contains("pq=/gh/ca.crl"));
+
+    let b1_leaf = fetch_peer_leaf_der_direct(https_b1_addr, "github.com", ca.ca_cert_pem()).await;
+    assert_eq!(extract_ascii_urls(&b1_leaf), vec![format!("http://{http_b1_addr}/ca.crl")]);
+
+    // Mode B with NO HTTP listener (http_port = 0) and NO Mode A CRL URL:
+    // must bind fallback ephemeral loopback CRL listener and embed its reachable URL
+    let listeners_b2 = bind_transparent_proxy(&TransparentConfig {
+        enabled: true,
+        https_port: 0,
+        http_port: 0,
+        manage_hosts: false,
+        ..TransparentConfig::default()
+    })
+    .await
+    .unwrap();
+    let https_b2_addr = listeners_b2.https_addr;
+    let handle_b2 = tokio::spawn(serve_transparent_proxy(
+        listeners_b2,
+        engine.clone(),
+        ca.clone(),
+        rx.clone(),
+    ));
+
+    let b2_leaf = fetch_peer_leaf_der_direct(https_b2_addr, "github.com", ca.ca_cert_pem()).await;
+    let b2_cdps = extract_ascii_urls(&b2_leaf);
+    assert_eq!(b2_cdps.len(), 1, "Mode B HTTPS-only must embed a fallback loopback CDP URL");
+    let fallback_crl = direct.get(&b2_cdps[0]).send().await.unwrap();
+    assert_eq!(fallback_crl.status(), StatusCode::OK);
+    assert_eq!(
+        fallback_crl.headers().get("content-type").unwrap().to_str().unwrap(),
+        "application/pkix-crl"
+    );
+    assert_eq!(fallback_crl.bytes().await.unwrap(), expected_crl);
+
+    // Mode A + Mode B combined with Mode B http_port = 0:
+    // Mode B must reuse Mode A's /ca.crl URL rather than binding a redundant fallback listener.
+    let listeners_b3 = bind_transparent_proxy(&TransparentConfig {
+        enabled: true,
+        https_port: 0,
+        http_port: 0,
+        manage_hosts: false,
+        ..TransparentConfig::default()
+    })
+    .await
+    .unwrap();
+    let https_b3_addr = listeners_b3.https_addr;
+    let mode_a_crl_url = xget_proxy::ca::crl_url_for_addr(proxy_a_addr);
+    let handle_b3 = tokio::spawn(xget_proxy::proxy_transparent::serve_transparent_proxy_with_crl(
+        listeners_b3,
+        engine,
+        ca.clone(),
+        vec![mode_a_crl_url.clone()],
+        rx,
+    ));
+
+    let b3_leaf = fetch_peer_leaf_der_direct(https_b3_addr, "github.com", ca.ca_cert_pem()).await;
+    assert_eq!(extract_ascii_urls(&b3_leaf), vec![mode_a_crl_url.clone()]);
+    let combined_crl = direct.get(&mode_a_crl_url).send().await.unwrap();
+    assert_eq!(combined_crl.status(), StatusCode::OK);
+    assert_eq!(combined_crl.bytes().await.unwrap(), expected_crl);
+
+    let _ = tx.send(true);
+    handle_a.await.unwrap().unwrap();
+    handle_b1.await.unwrap().unwrap();
+    handle_b2.await.unwrap().unwrap();
+    handle_b3.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stalled_tls_handshake_and_passthrough_proxy_time_out_cleanly() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = std::env::temp_dir().join(format!(
+        "xget-timeout-e2e-{:032x}",
+        rand::random::<u128>()
+    ));
+    let ca = Arc::new(CertAuthority::generate_and_save(&dir).unwrap());
+
+    // A blackhole passthrough proxy that accepts TCP connections and never replies.
+    let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap();
+    let blackhole_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = blackhole_listener.accept().await {
+            sockets.push(sock);
+        }
+    });
+
+    let xget_cfg = XgetConfig {
+        nodes: vec!["http://127.0.0.1:1".into()],
+        connect_timeout_secs: 1,
+        request_timeout_secs: 2,
+        min_interval_ms: 0,
+        ..XgetConfig::default()
+    };
+    let router = Arc::new(Router::from_config(&RoutingConfig::default(), &xget_cfg.nodes));
+    let engine = Arc::new(UpstreamEngine::new(xget_cfg, router, Arc::new(ProxyStats::default())).unwrap());
+    let (tx, rx) = watch::channel(false);
+
+    let (listener_a, state_a) = bind_forward_proxy(
+        ForwardProxyConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            passthrough_proxy: Some(format!("http://{blackhole_addr}")),
+            ..Default::default()
+        },
+        engine.clone(),
+        ca.clone(),
+    )
+    .await
+    .unwrap();
+    let proxy_a_addr = state_a.bound_addr;
+    let handle_a = tokio::spawn(serve_forward_proxy(listener_a, state_a, rx));
+
+    // 1. Stalled MITM TLS handshake (never sends ClientHello) must close within ~1-3s.
+    let mut mitm_tcp = tokio::net::TcpStream::connect(proxy_a_addr).await.unwrap();
+    mitm_tcp
+        .write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 128];
+    let n = mitm_tcp.read(&mut head).await.unwrap();
+    assert!(std::str::from_utf8(&head[..n]).unwrap().contains("200"));
+    let mut eof_buf = [0u8; 16];
+    let mitm_eof = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        mitm_tcp.read(&mut eof_buf),
+    )
+    .await
+    .expect("stalled TLS handshake should time out instead of hanging")
+    .unwrap();
+    assert_eq!(mitm_eof, 0);
+
+    // 2. Passthrough CONNECT through a blackhole proxy must time out instead of hanging.
+    let mut pass_tcp = tokio::net::TcpStream::connect(proxy_a_addr).await.unwrap();
+    pass_tcp
+        .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let n = pass_tcp.read(&mut head).await.unwrap();
+    assert!(std::str::from_utf8(&head[..n]).unwrap().contains("200"));
+    let pass_eof = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        pass_tcp.read(&mut eof_buf),
+    )
+    .await
+    .expect("blackhole passthrough CONNECT should time out instead of hanging")
+    .unwrap();
+    assert_eq!(pass_eof, 0);
+
+    let history = engine.history.snapshot();
+    assert!(
+        history
+            .iter()
+            .any(|e| e.host == "github.com" && e.error.as_deref() == Some("TLS 握手超时")),
+        "expected TLS timeout entry in history, got: {history:?}"
+    );
+    assert!(
+        history
+            .iter()
+            .any(|e| e.host == "example.com" && e.error.as_deref() == Some("无法连接上游")),
+        "expected upstream connect timeout entry in history, got: {history:?}"
+    );
+
+    let _ = tx.send(true);
+    handle_a.await.unwrap().unwrap();
+    blackhole_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

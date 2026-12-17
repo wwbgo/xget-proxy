@@ -1,7 +1,7 @@
-use crate::ca::CertAuthority;
+use crate::ca::{self, CertAuthority, CA_CRL_PATH};
 use crate::config::TransparentConfig;
 use crate::history::tls_handshake_error;
-use crate::proxy_http::{extract_request_host, ScopedExecutor};
+use crate::proxy_http::{crl_http_response, extract_request_host, ScopedExecutor};
 use crate::upstream::{text_response, UpstreamEngine};
 use anyhow::{anyhow, Context, Result};
 use hyper::body::Incoming;
@@ -9,7 +9,7 @@ use hyper::service::service_fn;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
@@ -130,7 +130,44 @@ pub async fn serve_transparent_proxy(
     ca: Arc<CertAuthority>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let tls_cfg = ca.build_sni_server_config()?;
+    serve_transparent_proxy_with_crl(listeners, engine, ca, Vec::new(), shutdown).await
+}
+
+pub async fn serve_transparent_proxy_with_crl(
+    listeners: TransparentListeners,
+    engine: Arc<UpstreamEngine>,
+    ca: Arc<CertAuthority>,
+    crl_urls: Vec<String>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let http_server = listeners.http_listener.zip(listeners.http_addr);
+    let mut crl_urls = ca::normalize_crl_urls(&crl_urls);
+    if let Some((_, http_addr)) = http_server.as_ref() {
+        let url = ca::crl_url_for_addr(*http_addr);
+        if !crl_urls.iter().any(|existing| existing == &url) {
+            crl_urls.push(url);
+        }
+    }
+
+    // If neither Mode A nor Mode B's HTTP port is serving /ca.crl, bind an ephemeral loopback
+    // HTTP listener solely for CRL distribution so Schannel revocation checks still succeed.
+    let fallback_crl = if crl_urls.is_empty() {
+        match bind_fallback_crl_listener(listeners.https_addr.ip()).await {
+            Ok((listener, addr)) => {
+                crl_urls.push(ca::crl_url_for_addr(addr));
+                info!(addr = %addr, "Mode B ephemeral CRL responder listening");
+                Some((listener, addr))
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to bind fallback loopback CRL listener; continuing without CDP");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let tls_cfg = ca.build_sni_server_config_with_crl(crl_urls)?;
 
     info!(addr = %listeners.https_addr, "Mode B (Hosts + SNI HTTPS transparent proxy) listening");
 
@@ -142,19 +179,55 @@ pub async fn serve_transparent_proxy(
         shutdown.clone(),
     );
 
-    if let Some(http_listener) = listeners.http_listener {
-        if let Some(addr) = listeners.http_addr {
-            info!(addr = %addr, "Mode B (Hosts HTTP transparent proxy) listening");
-            let http_task = serve_http_loop(http_listener, addr, engine, shutdown);
-            tokio::try_join!(https_task, http_task)?;
-        } else {
-            https_task.await?;
-        }
+    if let Some((http_listener, addr)) = http_server {
+        info!(addr = %addr, "Mode B (Hosts HTTP transparent proxy) listening");
+        let http_task = serve_http_loop(http_listener, addr, engine, ca, shutdown);
+        tokio::try_join!(https_task, http_task)?;
+    } else if let Some((crl_listener, addr)) = fallback_crl {
+        let crl_task = serve_crl_only_loop(crl_listener, addr, ca, shutdown);
+        tokio::try_join!(https_task, crl_task)?;
     } else {
         https_task.await?;
     }
 
     Ok(())
+}
+
+async fn bind_fallback_crl_listener(preferred_ip: IpAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let preferred_ip = if preferred_ip.is_loopback() {
+        preferred_ip
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    let preferred = SocketAddr::new(preferred_ip, 0);
+    match TcpListener::bind(preferred).await {
+        Ok(listener) => {
+            let addr = listener.local_addr()?;
+            Ok((listener, addr))
+        }
+        Err(_) if preferred_ip != IpAddr::V4(Ipv4Addr::LOCALHOST) => {
+            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+            let addr = listener.local_addr()?;
+            Ok((listener, addr))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_local_crl_request(req: &Request<Incoming>, local_addr: SocketAddr) -> bool {
+    if req.uri().path() != CA_CRL_PATH {
+        return false;
+    }
+    match extract_request_host(req) {
+        None => true,
+        Some(host) => {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip == local_addr.ip() || ip.is_loopback())
+        }
+    }
 }
 
 async fn serve_https_loop(
@@ -188,24 +261,32 @@ async fn serve_https_loop(
                     }
                 };
                 if !accept_mode_b(&stream, peer, local_addr) { continue; }
+                let _ = stream.set_nodelay(true);
                 let tls_cfg = tls_cfg.clone();
                 let engine = engine.clone();
                 let executor = executor.clone();
                 connections.spawn(async move {
                     let started = Instant::now();
                     let mut sni = None;
-                    let handshake = async {
+                    let tls_stream = match tokio::time::timeout(engine.connect_timeout(), async {
                         let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
                         sni = hello.client_hello().server_name().map(str::to_owned);
                         hello.into_stream(tls_cfg).await
-                    };
-                    let tls_stream = match handshake.await {
-                        Ok(s) => s,
-                        Err(e) => {
+                    }).await {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
                             debug!(peer = %peer, error = %e, "Mode B TLS handshake failed");
                             let host = sni.unwrap_or_else(|| local_addr.to_string());
                             engine.history.record_connection(
                                 "TLS", &host, "tls", started, Some(tls_handshake_error(&e)),
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(peer = %peer, "Mode B TLS handshake timed out");
+                            let host = sni.unwrap_or_else(|| local_addr.to_string());
+                            engine.history.record_connection(
+                                "TLS", &host, "tls", started, Some("TLS 握手超时"),
                             );
                             return;
                         }
@@ -244,6 +325,7 @@ async fn serve_http_loop(
     listener: TcpListener,
     local_addr: SocketAddr,
     engine: Arc<UpstreamEngine>,
+    ca: Arc<CertAuthority>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut connections = JoinSet::new();
@@ -270,13 +352,19 @@ async fn serve_http_loop(
                     }
                 };
                 if !accept_mode_b(&stream, peer, local_addr) { continue; }
+                let _ = stream.set_nodelay(true);
                 let engine = engine.clone();
+                let ca = ca.clone();
                 let executor = executor.clone();
                 connections.spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let engine = engine.clone();
+                        let ca = ca.clone();
                         async move {
+                            if is_local_crl_request(&req, local_addr) {
+                                return Ok::<_, std::convert::Infallible>(crl_http_response(&ca, req.method()));
+                            }
                             let resp = match extract_request_host(&req) {
                                 Some(h) => engine.handle_intercepted(req, &h, "http").await,
                                 None => text_response(StatusCode::BAD_REQUEST, "missing Host header"),
@@ -298,5 +386,68 @@ async fn serve_http_loop(
     connections.shutdown().await;
     executor.shutdown().await;
     debug!("Mode B accepted connections stopped");
+    Ok(())
+}
+
+async fn serve_crl_only_loop(
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    ca: Arc<CertAuthority>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut connections = JoinSet::new();
+    let executor = ScopedExecutor::new();
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    info!("Mode B fallback CRL listener shutting down");
+                    break;
+                }
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+            res = listener.accept() => {
+                let (stream, peer) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(error = %e, "Mode B fallback CRL accept failed");
+                        continue;
+                    }
+                };
+                if !accept_mode_b(&stream, peer, local_addr) { continue; }
+                let _ = stream.set_nodelay(true);
+                let ca = ca.clone();
+                let executor = executor.clone();
+                connections.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let ca = ca.clone();
+                        async move {
+                            let resp = if req.uri().path() == CA_CRL_PATH {
+                                crl_http_response(&ca, req.method())
+                            } else {
+                                text_response(StatusCode::NOT_FOUND, "not found")
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    if let Err(e) = auto::Builder::new(executor)
+                        .serve_connection(io, svc)
+                        .await
+                    {
+                        debug!(peer = %peer, error = %anyhow!("{}", e), "Mode B fallback CRL connection ended");
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    connections.shutdown().await;
+    executor.shutdown().await;
+    debug!("Mode B fallback CRL connections stopped");
     Ok(())
 }

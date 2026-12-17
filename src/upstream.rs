@@ -117,6 +117,10 @@ impl UpstreamEngine {
         self.nodes.iter().map(|n| n.base_url.clone()).collect()
     }
 
+    pub fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.cfg.connect_timeout_secs.max(1))
+    }
+
     /// Forward an intercepted HTTPS/HTTP request (`host`, `scheme`) via Xget (or direct fallback
     /// if the path isn't covered by Xget, such as non-API crates.io web pages).
     pub async fn handle_intercepted(
@@ -231,7 +235,21 @@ impl UpstreamEngine {
 
         let buffered_body: Option<Bytes> =
             if can_buffer {
-                match collect_bounded(incoming_body, self.cfg.max_retry_body_bytes).await {
+                let collect_res = tokio::time::timeout(
+                    Duration::from_secs(self.cfg.request_timeout_secs.max(1)),
+                    collect_bounded(incoming_body, self.cfg.max_retry_body_bytes),
+                )
+                .await;
+                let collect_res = match collect_res {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return text_response(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "request body read timed out",
+                        );
+                    }
+                };
+                match collect_res {
                     Ok(CollectedBody::Full(b)) => {
                         if method != Method::POST && !b.is_empty() {
                             return credential_policy_response();
@@ -271,16 +289,29 @@ impl UpstreamEngine {
                         )
                         .await
                         {
-                            Ok(Ok(resp)) => build_downstream_response(
-                                resp,
-                                Some((&node_base, &matched, orig_scheme)),
-                                Some(&self.nodes[node_idx].base_url),
-                            ),
+                            Ok(Ok(resp)) => {
+                                let status = resp.status();
+                                if is_retryable_status(status) {
+                                    if status == StatusCode::TOO_MANY_REQUESTS {
+                                        self.stats.rate_limited_429.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let backoff = parse_retry_after(resp.headers())
+                                        .unwrap_or_else(|| self.compute_backoff(0));
+                                    self.mark_node_cooldown(node_idx, backoff).await;
+                                }
+                                build_downstream_response(
+                                    resp,
+                                    Some((&node_base, &matched, orig_scheme)),
+                                    Some(&self.nodes[node_idx].base_url),
+                                )
+                            }
                             Ok(Err(e)) => {
+                                self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
                                 self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                                 text_response(StatusCode::BAD_GATEWAY, format!("xget error: {}", e))
                             }
                             Err(_) => {
+                                self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
                                 self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                                 text_response(StatusCode::GATEWAY_TIMEOUT, "xget request timed out")
                             }
@@ -310,16 +341,29 @@ impl UpstreamEngine {
                 )
                 .await
                 {
-                    Ok(Ok(resp)) => build_downstream_response(
-                        resp,
-                        Some((&node_base, &matched, orig_scheme)),
-                        Some(&node_base),
-                    ),
+                    Ok(Ok(resp)) => {
+                        let status = resp.status();
+                        if is_retryable_status(status) {
+                            if status == StatusCode::TOO_MANY_REQUESTS {
+                                self.stats.rate_limited_429.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let backoff = parse_retry_after(resp.headers())
+                                .unwrap_or_else(|| self.compute_backoff(0));
+                            self.mark_node_cooldown(node_idx, backoff).await;
+                        }
+                        build_downstream_response(
+                            resp,
+                            Some((&node_base, &matched, orig_scheme)),
+                            Some(&node_base),
+                        )
+                    }
                     Ok(Err(e)) => {
+                        self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
                         self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                         text_response(StatusCode::BAD_GATEWAY, format!("xget error: {}", e))
                     }
                     Err(_) => {
+                        self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
                         self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                         text_response(StatusCode::GATEWAY_TIMEOUT, "xget request timed out")
                     }
@@ -364,12 +408,7 @@ impl UpstreamEngine {
             match send_result {
                 Ok(Ok(resp)) => {
                     let status = resp.status();
-                    if status == StatusCode::TOO_MANY_REQUESTS
-                        || status == StatusCode::BAD_GATEWAY
-                        || status == StatusCode::SERVICE_UNAVAILABLE
-                        || status == StatusCode::GATEWAY_TIMEOUT
-            || status == StatusCode::REQUEST_TIMEOUT
-                    {
+                    if is_retryable_status(status) {
                         if status == StatusCode::TOO_MANY_REQUESTS {
                             self.stats.rate_limited_429.fetch_add(1, Ordering::Relaxed);
                         }
@@ -561,6 +600,17 @@ fn incoming_to_reqwest_stream(body: Incoming) -> reqwest::Body {
         }
     });
     reqwest::Body::wrap_stream(stream)
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+            | StatusCode::REQUEST_TIMEOUT
+    )
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {

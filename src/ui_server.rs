@@ -218,8 +218,14 @@ async fn handle_ui_request(req: Request<Incoming>, state: Arc<UiState>) -> Respo
     }
 
     if method == Method::GET && path == "/api/state" {
-        let snap = state.controller.snapshot();
-        return json_response(StatusCode::OK, &snap);
+        let ctrl = state.controller.clone();
+        return match tokio::task::spawn_blocking(move || ctrl.snapshot()).await {
+            Ok(snap) => json_response(StatusCode::OK, &snap),
+            Err(e) => json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("snapshot task join error: {}", e),
+            ),
+        };
     }
 
     if method == Method::POST && path.starts_with("/api/") {
@@ -376,9 +382,15 @@ async fn handle_ui_request(req: Request<Incoming>, state: Arc<UiState>) -> Respo
                         return json_error(StatusCode::BAD_REQUEST, format!("bad request: {}", e))
                     }
                 };
-                match sysproxy::copy_to_clipboard(&parsed.text) {
-                    Ok(()) => json_response(StatusCode::OK, &serde_json::json!({ "ok": true })),
-                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e)),
+                match tokio::task::spawn_blocking(move || sysproxy::copy_to_clipboard(&parsed.text))
+                    .await
+                {
+                    Ok(Ok(())) => json_response(StatusCode::OK, &serde_json::json!({ "ok": true })),
+                    Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e)),
+                    Err(e) => json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("task join error: {}", e),
+                    ),
                 }
             }
             "/api/open-path" => {
@@ -388,9 +400,9 @@ async fn handle_ui_request(req: Request<Incoming>, state: Arc<UiState>) -> Respo
                         return json_error(StatusCode::BAD_REQUEST, format!("bad request: {}", e))
                     }
                 };
-                let res = match parsed.target.as_str() {
-                    "config" => state
-                        .controller
+                let ctrl = state.controller.clone();
+                let res = tokio::task::spawn_blocking(move || match parsed.target.as_str() {
+                    "config" => ctrl
                         .ensure_config_file_exists()
                         .and_then(|p| sysproxy::open_in_shell(&p)),
                     "data_dir" => {
@@ -399,10 +411,15 @@ async fn handle_ui_request(req: Request<Incoming>, state: Arc<UiState>) -> Respo
                         sysproxy::open_in_shell(&dir)
                     }
                     _ => Err(anyhow::anyhow!("unknown target")),
-                };
+                })
+                .await;
                 match res {
-                    Ok(()) => json_response(StatusCode::OK, &serde_json::json!({ "ok": true })),
-                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e)),
+                    Ok(Ok(())) => json_response(StatusCode::OK, &serde_json::json!({ "ok": true })),
+                    Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e)),
+                    Err(e) => json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("task join error: {}", e),
+                    ),
                 }
             }
             _ => json_error(StatusCode::NOT_FOUND, "not found"),

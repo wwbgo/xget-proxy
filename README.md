@@ -5,7 +5,7 @@
 ## 核心特性
 
 - **双模合一，核心复用**：
-  - **模式 A（默认，无需管理员权限）**：选择性 MITM HTTP/HTTPS 正向代理（默认 `127.0.0.1:17890`，避开常见 `7897` 端口）。仅对命中的 Xget 域名解密并改写路径转发；**非目标域名不解密 TLS，直接 TCP 透传**（可配置链式转交 `passthrough_proxy`）。同时内置 `/proxy.pac`、`/ca.crt`、`/_xget/status`。
+  - **模式 A（默认，无需管理员权限）**：选择性 MITM HTTP/HTTPS 正向代理（默认 `127.0.0.1:17890`，避开常见 `7897` 端口）。仅对命中的 Xget 域名解密并改写路径转发；**非目标域名不解密 TLS，直接 TCP 透传**（可配置链式转交 `passthrough_proxy`）。同时内置 `/proxy.pac`、`/ca.crt`、`/ca.crl`、`/_xget/status`。
   - **模式 B（`--hosts`，需管理员权限）**：自动维护系统 `hosts`，本地监听回环地址的 `443/80` 端口（Windows 默认 `127.0.0.2`，macOS 默认 `127.0.0.1`），按 TLS **SNI** 动态签发证书并转发到 Xget，退出（`Ctrl+C`）时自动还原 `hosts` 并刷新 DNS 缓存。**连 `HTTPS_PROXY` 都无需配置**，对不认代理环境变量的第三方程序也彻底无感知。
 - **完整 Xget 路由目录**：内置对齐 `xixu-me/xget` 的全部平台规则（含 `github.com` -> `/gh/...`、`raw.githubusercontent.com` -> `/gh/<owner>/<repo>/raw/...`、`gist.github.com` -> `/gist/...`、`crates.io`、`pypi.org`、`registry.npmjs.org`、`huggingface.co` 等），支持按平台启停与自定义规则。
 - **应对公共节点 429 限流**：内置并发控制（`max_concurrency`）、最小请求间隔节流（`min_interval_ms`）、`429/502/503/504` 指数退避与 `Retry-After` 重试（支持缓冲 ≤ 1MiB 的 `git-upload-pack` POST 请求以便重试）、多节点自动故障切换。

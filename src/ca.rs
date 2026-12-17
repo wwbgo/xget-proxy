@@ -1,17 +1,20 @@
 use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
 use dashmap::DashMap;
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyIdMethod, KeyPair, KeyUsagePurpose,
+    BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
+    CrlDistributionPoint, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair,
+    KeyUsagePurpose, SerialNumber,
 };
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use time::{Duration, OffsetDateTime};
 use tracing::{debug, warn};
 
@@ -23,14 +26,61 @@ mod linux;
 pub const CA_CERT_FILENAME: &str = "ca.crt";
 pub const CA_KEY_FILENAME: &str = "ca.key";
 pub const CA_COMMON_NAME: &str = "Xget Local Proxy Root CA";
+pub const CA_CRL_PATH: &str = "/ca.crl";
+
+/// Format the local HTTP CRL Distribution Point URL for a bound proxy listener address.
+pub fn crl_url_for_addr(addr: SocketAddr) -> String {
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    match (ip, addr.port()) {
+        (IpAddr::V4(v4), 80) => format!("http://{v4}{CA_CRL_PATH}"),
+        (IpAddr::V6(v6), 80) => format!("http://[{v6}]{CA_CRL_PATH}"),
+        (IpAddr::V4(v4), port) => format!("http://{v4}:{port}{CA_CRL_PATH}"),
+        (IpAddr::V6(v6), port) => format!("http://[{v6}]:{port}{CA_CRL_PATH}"),
+    }
+}
+
+const MAX_LEAF_CACHE_ENTRIES: usize = 512;
+
+struct CachedLeaf {
+    certified: Arc<CertifiedKey>,
+    not_before: OffsetDateTime,
+    refresh_after: OffsetDateTime,
+}
+
+struct CachedCrl {
+    der: Bytes,
+    this_update: OffsetDateTime,
+    refresh_after: OffsetDateTime,
+}
+
+#[derive(Default)]
+struct CrlCacheState {
+    cached: Option<CachedCrl>,
+    last_crl_number: u64,
+}
+
+fn compute_sha256_fingerprint(der: &[u8]) -> String {
+    let digest = Sha256::digest(der);
+    digest
+        .iter()
+        .map(|b| format!("{:02X}", b))
+        .collect::<Vec<_>>()
+        .join(":")
+}
 
 pub struct CertAuthority {
     ca_dir: PathBuf,
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
+    ca_fingerprint: String,
     ca_cert: Certificate,
     ca_key: KeyPair,
-    cache: DashMap<String, Arc<CertifiedKey>>,
+    cache: DashMap<(String, Vec<String>), CachedLeaf>,
+    crl_cache: RwLock<CrlCacheState>,
 }
 
 impl std::fmt::Debug for CertAuthority {
@@ -60,12 +110,7 @@ impl CertAuthority {
     }
 
     pub fn sha256_fingerprint(&self) -> String {
-        let digest = Sha256::digest(self.ca_cert_der.as_ref());
-        digest
-            .iter()
-            .map(|b| format!("{:02X}", b))
-            .collect::<Vec<_>>()
-            .join(":")
+        self.ca_fingerprint.clone()
     }
 
     /// Load existing CA from `dir`, or generate a new one if missing.
@@ -124,13 +169,16 @@ impl CertAuthority {
         write_private_key(&key_path, &ca_key_pem)
             .with_context(|| format!("failed to write {}", key_path.display()))?;
 
+        let ca_fingerprint = compute_sha256_fingerprint(ca_cert_der.as_ref());
         Ok(Self {
             ca_dir: dir.to_path_buf(),
             ca_cert_pem,
             ca_cert_der,
+            ca_fingerprint,
             ca_cert,
             ca_key,
             cache: DashMap::new(),
+            crl_cache: RwLock::new(CrlCacheState::default()),
         })
     }
 
@@ -157,18 +205,74 @@ impl CertAuthority {
             .self_signed(&ca_key)
             .context("failed to reconstruct CA signing handle")?;
 
+        let ca_fingerprint = compute_sha256_fingerprint(ca_cert_der.as_ref());
         Ok(Self {
             ca_dir: dir.to_path_buf(),
             ca_cert_pem,
             ca_cert_der,
+            ca_fingerprint,
             ca_cert,
             ca_key,
             cache: DashMap::new(),
+            crl_cache: RwLock::new(CrlCacheState::default()),
         })
+    }
+
+    /// Return a valid DER-encoded X.509 v2 CRL signed by this Root CA, regenerating automatically
+    /// before expiry or after backward clock adjustments so long-running proxies never serve
+    /// stale or not-yet-valid revocation lists.
+    pub fn crl_der(&self) -> Result<Bytes> {
+        let now = OffsetDateTime::now_utc();
+        if let Some(cached) = self.crl_cache.read().unwrap().cached.as_ref() {
+            if now >= cached.this_update && now < cached.refresh_after {
+                return Ok(cached.der.clone());
+            }
+        }
+
+        let mut guard = self.crl_cache.write().unwrap();
+        let now = OffsetDateTime::now_utc();
+        if let Some(cached) = guard.cached.as_ref() {
+            if now >= cached.this_update && now < cached.refresh_after {
+                return Ok(cached.der.clone());
+            }
+        }
+
+        let candidate = now.unix_timestamp().max(1) as u64;
+        let crl_number = candidate.max(guard.last_crl_number.saturating_add(1));
+        let this_update = now - Duration::hours(1);
+
+        let crl = CertificateRevocationListParams {
+            this_update,
+            next_update: now + Duration::days(7),
+            crl_number: SerialNumber::from(crl_number),
+            issuing_distribution_point: None,
+            revoked_certs: Vec::new(),
+            key_identifier_method: self.ca_cert.params().key_identifier_method.clone(),
+        }
+        .signed_by(&self.ca_cert, &self.ca_key)
+        .context("failed to sign local CA CRL")?;
+
+        let der = Bytes::from(crl.der().to_vec());
+        guard.last_crl_number = crl_number;
+        guard.cached = Some(CachedCrl {
+            der: der.clone(),
+            this_update,
+            refresh_after: now + Duration::hours(24),
+        });
+        Ok(der)
     }
 
     /// Get cached leaf `CertifiedKey` for `host`, or mint a fresh one signed by this Root CA.
     pub fn get_or_issue(&self, raw_host: &str) -> Result<Arc<CertifiedKey>> {
+        self.get_or_issue_with_crl(raw_host, &[])
+    }
+
+    /// Get cached leaf `CertifiedKey` for `host` with optional CRL Distribution Point URIs.
+    pub fn get_or_issue_with_crl(
+        &self,
+        raw_host: &str,
+        crl_urls: &[String],
+    ) -> Result<Arc<CertifiedKey>> {
         let host = raw_host
             .trim()
             .trim_end_matches('.')
@@ -177,8 +281,13 @@ impl CertAuthority {
             return Err(anyhow!("cannot mint certificate for empty hostname"));
         }
 
-        if let Some(existing) = self.cache.get(&host) {
-            return Ok(existing.clone());
+        let now = OffsetDateTime::now_utc();
+        let normalized_crl_urls = normalize_crl_urls(crl_urls);
+        let cache_key = (host.clone(), normalized_crl_urls.clone());
+        if let Some(existing) = self.cache.get(&cache_key) {
+            if now >= existing.not_before && now < existing.refresh_after {
+                return Ok(existing.certified.clone());
+            }
         }
 
         let mut params = CertificateParams::new(vec![host.clone()])
@@ -191,8 +300,13 @@ impl CertAuthority {
             KeyUsagePurpose::KeyEncipherment,
         ];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let now = OffsetDateTime::now_utc();
-        params.not_before = now - Duration::days(1);
+        if !normalized_crl_urls.is_empty() {
+            params.crl_distribution_points = vec![CrlDistributionPoint {
+                uris: normalized_crl_urls.clone(),
+            }];
+        }
+        let not_before = now - Duration::days(1);
+        params.not_before = not_before;
         params.not_after = now + Duration::days(365);
         params.distinguished_name.push(DnType::CommonName, &host);
 
@@ -208,16 +322,42 @@ impl CertAuthority {
 
         let chain = vec![leaf_cert.der().clone(), self.ca_cert_der.clone()];
         let certified = Arc::new(CertifiedKey::new(chain, signing_key));
-        self.cache.insert(host.clone(), certified.clone());
-        debug!(host = %host, "minted dynamic leaf TLS certificate");
+        if self.cache.len() >= MAX_LEAF_CACHE_ENTRIES {
+            self.cache
+                .retain(|_, entry| now >= entry.not_before && now < entry.refresh_after);
+            if self.cache.len() >= MAX_LEAF_CACHE_ENTRIES {
+                self.cache.clear();
+            }
+        }
+        self.cache.insert(
+            cache_key,
+            CachedLeaf {
+                certified: certified.clone(),
+                not_before,
+                refresh_after: now + Duration::days(180),
+            },
+        );
+        debug!(host = %host, crl_urls = ?normalized_crl_urls, "minted dynamic leaf TLS certificate");
         Ok(certified)
     }
 
     /// Build a `rustls::ServerConfig` that dynamically mints leaf certs from SNI (for Mode B).
     pub fn build_sni_server_config(self: &Arc<Self>) -> Result<Arc<rustls::ServerConfig>> {
+        self.build_sni_server_config_with_crl(Vec::new())
+    }
+
+    /// Build a `rustls::ServerConfig` that dynamically mints leaf certs from SNI with CDP URIs.
+    pub fn build_sni_server_config_with_crl(
+        self: &Arc<Self>,
+        crl_urls: Vec<String>,
+    ) -> Result<Arc<rustls::ServerConfig>> {
+        let resolver = Arc::new(SniHostResolver {
+            ca: self.clone(),
+            crl_urls: normalize_crl_urls(&crl_urls),
+        });
         let mut cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_cert_resolver(self.clone());
+            .with_cert_resolver(resolver);
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Arc::new(cfg))
     }
@@ -227,9 +367,19 @@ impl CertAuthority {
         self: &Arc<Self>,
         fallback_host: String,
     ) -> Result<Arc<rustls::ServerConfig>> {
+        self.build_connect_server_config_with_crl(fallback_host, Vec::new())
+    }
+
+    /// Build a `rustls::ServerConfig` for a CONNECT tunnel with CDP URIs embedded in minted certs.
+    pub fn build_connect_server_config_with_crl(
+        self: &Arc<Self>,
+        fallback_host: String,
+        crl_urls: Vec<String>,
+    ) -> Result<Arc<rustls::ServerConfig>> {
         let resolver = Arc::new(FallbackHostResolver {
             ca: self.clone(),
             fallback_host,
+            crl_urls: normalize_crl_urls(&crl_urls),
         });
         let mut cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -237,6 +387,17 @@ impl CertAuthority {
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Arc::new(cfg))
     }
+}
+
+pub(crate) fn normalize_crl_urls(crl_urls: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in crl_urls {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|u| u == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 impl ResolvesServerCert for CertAuthority {
@@ -253,9 +414,29 @@ impl ResolvesServerCert for CertAuthority {
 }
 
 #[derive(Debug)]
+struct SniHostResolver {
+    ca: Arc<CertAuthority>,
+    crl_urls: Vec<String>,
+}
+
+impl ResolvesServerCert for SniHostResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let host = client_hello.server_name()?;
+        match self.ca.get_or_issue_with_crl(host, &self.crl_urls) {
+            Ok(ck) => Some(ck),
+            Err(e) => {
+                warn!(host = %host, error = %e, "failed to issue leaf certificate");
+                None
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct FallbackHostResolver {
     ca: Arc<CertAuthority>,
     fallback_host: String,
+    crl_urls: Vec<String>,
 }
 
 impl ResolvesServerCert for FallbackHostResolver {
@@ -263,7 +444,7 @@ impl ResolvesServerCert for FallbackHostResolver {
         let host = client_hello
             .server_name()
             .unwrap_or(&self.fallback_host);
-        match self.ca.get_or_issue(host) {
+        match self.ca.get_or_issue_with_crl(host, &self.crl_urls) {
             Ok(ck) => Some(ck),
             Err(e) => {
                 warn!(host = %host, error = %e, "failed to issue leaf certificate");
@@ -520,6 +701,158 @@ mod tests {
         rotate_ca_with_check(&dir, |_| Ok(())).unwrap();
         assert_ne!(fs::read(CertAuthority::cert_path_in(&dir)).unwrap(), old_cert);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn crl_url_for_addr_formats_loopback_and_default_ports() {
+        assert_eq!(
+            crl_url_for_addr("127.0.0.1:17890".parse().unwrap()),
+            "http://127.0.0.1:17890/ca.crl"
+        );
+        assert_eq!(
+            crl_url_for_addr("127.0.0.2:80".parse().unwrap()),
+            "http://127.0.0.2/ca.crl"
+        );
+        assert_eq!(
+            crl_url_for_addr("0.0.0.0:17890".parse().unwrap()),
+            "http://127.0.0.1:17890/ca.crl"
+        );
+        assert_eq!(
+            crl_url_for_addr("[::1]:80".parse().unwrap()),
+            "http://[::1]/ca.crl"
+        );
+        assert_eq!(
+            crl_url_for_addr("[::]:17890".parse().unwrap()),
+            "http://[::1]:17890/ca.crl"
+        );
+    }
+
+    #[test]
+    fn reloaded_ca_issues_cdp_leaf_and_verifiable_crl() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "xget_proxy_crl_test_{:032x}",
+            rand::random::<u128>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let _ca1 = CertAuthority::generate_and_save(&dir).unwrap();
+        let ca2 = CertAuthority::load(&dir).unwrap();
+
+        let crl_url = "http://127.0.0.1:17890/ca.crl".to_string();
+        let other_crl_url = "http://127.0.0.2/ca.crl".to_string();
+        let leaf_a = ca2
+            .get_or_issue_with_crl("github.com", std::slice::from_ref(&crl_url))
+            .unwrap();
+        let leaf_b = ca2
+            .get_or_issue_with_crl("github.com", std::slice::from_ref(&other_crl_url))
+            .unwrap();
+
+        // Leaf DER must embed the CDP URI and cache entries must be keyed by CRL URLs
+        let leaf_a_der = leaf_a.cert[0].as_ref();
+        let leaf_b_der = leaf_b.cert[0].as_ref();
+        assert!(leaf_a_der.windows(crl_url.len()).any(|w| w == crl_url.as_bytes()));
+        assert!(!leaf_a_der.windows(other_crl_url.len()).any(|w| w == other_crl_url.as_bytes()));
+        assert!(leaf_b_der.windows(other_crl_url.len()).any(|w| w == other_crl_url.as_bytes()));
+        assert_ne!(leaf_a_der, leaf_b_der);
+
+        // Signed CRL must cryptographically verify with rustls WebPkiServerVerifier
+        let crl_der = ca2.crl_der().unwrap();
+        assert!(!crl_der.is_empty());
+        // Cached second call returns identical bytes
+        assert_eq!(ca2.crl_der().unwrap(), crl_der);
+
+        let mut root_store = RootCertStore::empty();
+        root_store.add(ca2.ca_cert_der.clone()).unwrap();
+        let verifier = WebPkiServerVerifier::builder(Arc::new(root_store))
+            .with_crls([rustls_pki_types::CertificateRevocationListDer::from(
+                crl_der.to_vec(),
+            )])
+            .build()
+            .unwrap();
+        let server_name = ServerName::try_from("github.com").unwrap();
+        verifier
+            .verify_server_cert(
+                &leaf_a.cert[0],
+                &leaf_a.cert[1..],
+                &server_name,
+                &[],
+                UnixTime::now(),
+            )
+            .expect("leaf cert must verify against reloaded Root CA with signed CRL");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crl_der_regenerates_when_clock_steps_before_this_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "xget_proxy_crl_clock_test_{:032x}",
+            rand::random::<u128>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ca = CertAuthority::generate_and_save(&dir).unwrap();
+
+        let first = ca.crl_der().unwrap();
+        let first_num = ca.crl_cache.read().unwrap().last_crl_number;
+
+        // Simulate a backward clock jump leaving cached this_update in the future.
+        {
+            let mut guard = ca.crl_cache.write().unwrap();
+            guard.cached.as_mut().unwrap().this_update =
+                OffsetDateTime::now_utc() + Duration::hours(2);
+        }
+
+        let second = ca.crl_der().unwrap();
+        let second_num = ca.crl_cache.read().unwrap().last_crl_number;
+        assert!(second_num > first_num, "regenerated CRL must advance crl_number");
+        assert_ne!(second, first, "clock rollback must invalidate future-dated cached CRL");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaf_cache_refreshes_stale_entries_and_stays_bounded() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "xget_proxy_leaf_cache_test_{:032x}",
+            rand::random::<u128>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ca = CertAuthority::generate_and_save(&dir).unwrap();
+
+        let first = ca.get_or_issue("github.com").unwrap();
+        let key = ("github.com".to_string(), Vec::new());
+
+        // Simulate nearing expiry -> must mint a fresh leaf certificate
+        ca.cache.get_mut(&key).unwrap().refresh_after =
+            OffsetDateTime::now_utc() - Duration::seconds(1);
+        let refreshed = ca.get_or_issue("github.com").unwrap();
+        assert_ne!(first.cert[0].as_ref(), refreshed.cert[0].as_ref());
+
+        // Simulate backward clock jump -> must mint a fresh leaf certificate
+        ca.cache.get_mut(&key).unwrap().not_before =
+            OffsetDateTime::now_utc() + Duration::hours(2);
+        let after_rollback = ca.get_or_issue("github.com").unwrap();
+        assert_ne!(refreshed.cert[0].as_ref(), after_rollback.cert[0].as_ref());
+
+        // Filling past MAX_LEAF_CACHE_ENTRIES must evict rather than grow unbounded
+        for idx in 0..MAX_LEAF_CACHE_ENTRIES {
+            let synthetic_key = (format!("host-{idx}.example"), Vec::new());
+            ca.cache.insert(
+                synthetic_key,
+                CachedLeaf {
+                    certified: after_rollback.clone(),
+                    not_before: OffsetDateTime::now_utc() - Duration::days(1),
+                    refresh_after: OffsetDateTime::now_utc() + Duration::days(180),
+                },
+            );
+        }
+        assert!(ca.cache.len() >= MAX_LEAF_CACHE_ENTRIES);
+        let _ = ca.get_or_issue("overflow.example").unwrap();
+        assert!(ca.cache.len() <= MAX_LEAF_CACHE_ENTRIES);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

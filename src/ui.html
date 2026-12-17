@@ -987,17 +987,33 @@ async function openPath(target) {
   }
 }
 
+let pollInFlight = false;
+
 async function pollState() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
     const s = await apiGet('/api/state');
     updateLiveUI(s);
   } catch (e) {
     // keep silent on transient reload
+  } finally {
+    pollInFlight = false;
   }
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    pollState();
+  }
+});
+
 pollState();
-setInterval(pollState, 2000);
+setInterval(() => {
+  if (!document.hidden) {
+    pollState();
+  }
+}, 2000);
 </script>
 </body>
 </html>

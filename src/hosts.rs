@@ -155,7 +155,11 @@ fn write_hosts(path: &Path, expected: &str, updated: &str) -> Result<()> {
 pub fn flush_dns_cache() {
     #[cfg(windows)]
     {
-        match Command::new("ipconfig").arg("/flushdns").output() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("ipconfig");
+        cmd.arg("/flushdns").creation_flags(CREATE_NO_WINDOW);
+        match cmd.output() {
             Ok(out) if out.status.success() => info!("flushed Windows DNS resolver cache"),
             Ok(out) => warn!(
                 code = ?out.status.code(),

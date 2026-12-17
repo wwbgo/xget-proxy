@@ -329,7 +329,7 @@ impl Router {
             .collect();
 
         format!(
-            "function FindProxyForURL(url, host) {{\n  var h = host.toLowerCase();\n  var xgetHosts = {{\n{}\n  }};\n  if (xgetHosts[h]) {{\n    return \"PROXY {}\";\n  }}\n  return \"{}\";\n}}\n",
+            "function FindProxyForURL(url, host) {{\n  var h = host.toLowerCase().replace(/\\.$/, \"\");\n  if (h === \"localhost\" || h === \"::1\" || h === \"[::1]\" || /^127\\.(?:[0-9]{{1,3}}\\.){{2}}[0-9]{{1,3}}$/.test(h)) {{\n    return \"DIRECT\";\n  }}\n  var xgetHosts = {{\n{}\n  }};\n  if (xgetHosts[h]) {{\n    return \"PROXY {}\";\n  }}\n  return \"{}\";\n}}\n",
             hosts_js.join(",\n"),
             proxy_addr,
             fallback
@@ -481,5 +481,20 @@ mod tests {
         });
         let router = Router::from_config(&cfg, &["https://xget.xi-xu.me".into()]);
         assert!(!router.matches_host("xget.xi-xu.me"));
+    }
+
+    #[test]
+    fn pac_routes_loopback_direct_even_with_passthrough_proxy() {
+        let router = Router::from_config(&RoutingConfig::default(), &["https://xget.xi-xu.me".into()]);
+        let pac = router.generate_pac("127.0.0.1:17890", Some("http://127.0.0.1:7897"));
+        let direct_pos = pac
+            .find("/^127\\.(?:[0-9]{1,3}\\.){2}[0-9]{1,3}$/.test(h)")
+            .expect("strict IPv4 loopback bypass missing");
+        let fallback_pos = pac.find("PROXY 127.0.0.1:7897; DIRECT").expect("fallback missing");
+        assert!(direct_pos < fallback_pos);
+        assert!(
+            !pac.contains("indexOf(\"127.\")"),
+            "PAC must not use prefix matching that false-positives on domains like 127.0.0.1.nip.io"
+        );
     }
 }

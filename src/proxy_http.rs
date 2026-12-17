@@ -1,16 +1,17 @@
-use crate::ca::CertAuthority;
+use crate::ca::{self, CertAuthority, CA_CRL_PATH};
 use crate::config::ForwardProxyConfig;
 use crate::history::tls_handshake_error;
 use crate::router::Router;
 use crate::upstream::{full_body, text_response, BoxBody, UpstreamEngine};
 use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -137,6 +138,7 @@ pub async fn serve_forward_proxy(
                         continue;
                     }
                 };
+                let _ = stream.set_nodelay(true);
                 let state = state.clone();
                 let tunnels_tx = tunnels_tx.clone();
                 connections.spawn(async move {
@@ -179,8 +181,8 @@ async fn handle_proxy_request(
         return handle_connect(req, state, tunnels);
     }
 
-    // Direct local endpoints (when accessed as http://127.0.0.1:17890/...)
-    if req.uri().scheme().is_none() {
+    // Direct local endpoints (e.g. GET /ca.crl or proxy-form GET http://127.0.0.1:17890/ca.crl)
+    if is_local_endpoint_request(&req, state.bound_addr) {
         return handle_local_endpoint(&req, &state);
     }
 
@@ -223,6 +225,83 @@ async fn handle_proxy_request(
     response
 }
 
+fn is_local_endpoint_request(req: &Request<Incoming>, bound_addr: SocketAddr) -> bool {
+    is_local_endpoint_uri(req.uri(), bound_addr)
+}
+
+fn is_local_endpoint_uri(uri: &hyper::Uri, bound_addr: SocketAddr) -> bool {
+    if uri.scheme().is_none() {
+        return true;
+    }
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+    {
+        return false;
+    }
+    let port = uri.port_u16().unwrap_or(80);
+    if port != bound_addr.port() {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return matches!(
+            bound_addr.ip(),
+            IpAddr::V4(v4) if v4.is_unspecified() || v4 == Ipv4Addr::LOCALHOST
+        ) || matches!(
+            bound_addr.ip(),
+            IpAddr::V6(v6) if v6.is_unspecified() || v6 == Ipv6Addr::LOCALHOST
+        );
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| {
+        ip == bound_addr.ip()
+            || (bound_addr.ip().is_unspecified()
+                && ip.is_loopback()
+                && ip.is_ipv4() == bound_addr.ip().is_ipv4())
+    })
+}
+
+pub(crate) fn crl_http_response(ca: &CertAuthority, method: &Method) -> Response<BoxBody> {
+    if *method != Method::GET && *method != Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header("allow", "GET, HEAD")
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(full_body("method not allowed"))
+            .unwrap();
+    }
+    match ca.crl_der() {
+        Ok(der) => {
+            let len = der.len();
+            let body = if *method == Method::HEAD {
+                Bytes::new()
+            } else {
+                der
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/pkix-crl")
+                .header("cache-control", "no-cache")
+                .header("content-length", len.to_string())
+                .body(full_body(body))
+                .unwrap()
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to generate local CA CRL");
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to generate CRL: {e}"),
+            )
+        }
+    }
+}
+
 fn handle_local_endpoint(req: &Request<Incoming>, state: &HttpProxyState) -> Response<BoxBody> {
     match req.uri().path() {
         "/_xget/status" | "/status" => {
@@ -262,10 +341,11 @@ fn handle_local_endpoint(req: &Request<Incoming>, state: &HttpProxyState) -> Res
             )
             .body(full_body(state.ca.ca_cert_pem().to_string()))
             .unwrap(),
+        CA_CRL_PATH => crl_http_response(&state.ca, req.method()),
         _ => text_response(
             StatusCode::OK,
             format!(
-                "xget-proxy is running on {}.\nEndpoints: /_xget/status, /proxy.pac, /ca.crt\n",
+                "xget-proxy is running on {}.\nEndpoints: /_xget/status, /proxy.pac, /ca.crt, /ca.crl\n",
                 state.bound_addr
             ),
         ),
@@ -359,18 +439,28 @@ async fn serve_mitm_tunnel(
     executor: ScopedExecutor,
     started: Instant,
 ) -> Result<()> {
-    let server_cfg = state.ca.build_connect_server_config(fallback_host.clone())?;
+    let crl_urls = vec![ca::crl_url_for_addr(state.bound_addr)];
+    let server_cfg = state
+        .ca
+        .build_connect_server_config_with_crl(fallback_host.clone(), crl_urls)?;
     let acceptor = TlsAcceptor::from(server_cfg);
-    let tls_stream = acceptor
-        .accept(TokioIo::new(upgraded))
-        .await
-        .map_err(|e| {
-            state.engine.history.record_connection(
-                "TLS", &fallback_host, "tls", started, Some(tls_handshake_error(&e)),
-            );
-            e
-        })
-        .context("TLS handshake failed")?;
+    let tls_stream = tokio::time::timeout(
+        state.engine.connect_timeout(),
+        acceptor.accept(TokioIo::new(upgraded)),
+    )
+    .await
+    .map_err(|_| {
+        state.engine.history.record_connection(
+            "TLS", &fallback_host, "tls", started, Some("TLS 握手超时"),
+        );
+        anyhow!("TLS handshake timed out")
+    })?
+    .inspect_err(|e| {
+        state.engine.history.record_connection(
+            "TLS", &fallback_host, "tls", started, Some(tls_handshake_error(e)),
+        );
+    })
+    .context("TLS handshake failed")?;
 
     let sni_host = tls_stream
         .get_ref()
@@ -406,16 +496,27 @@ async fn tunnel_passthrough(
 ) -> Result<()> {
     let mut client = TokioIo::new(upgraded);
     let passthrough_proxy = state.cfg.passthrough_proxy.as_deref().filter(|s| !s.trim().is_empty());
+    let connect_timeout = state.engine.connect_timeout();
     let upstream = match passthrough_proxy {
-        Some(proxy_url) => connect_via_http_proxy(proxy_url, target_host, target_port).await,
-        None => TcpStream::connect((target_host, target_port))
+        Some(proxy_url) => tokio::time::timeout(
+            connect_timeout,
+            connect_via_http_proxy(proxy_url, target_host, target_port),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out connecting via passthrough proxy {}", proxy_url))
+        .and_then(|res| res),
+        None => tokio::time::timeout(connect_timeout, TcpStream::connect((target_host, target_port)))
             .await
-            .with_context(|| format!("failed to connect {}:{}", target_host, target_port)),
+            .map_err(|_| anyhow!("timed out connecting {}:{}", target_host, target_port))
+            .and_then(|res| {
+                res.with_context(|| format!("failed to connect {}:{}", target_host, target_port))
+            }),
     };
     let history = &state.engine.history;
     let mut upstream = upstream.inspect_err(|_| {
         history.record_connection("CONNECT", target_host, "tunnel", started, Some("无法连接上游"));
     })?;
+    let _ = upstream.set_nodelay(true);
     history.record_connection("CONNECT", target_host, "tunnel", started, None);
     if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
         history.record_connection("CONNECT", target_host, "tunnel", started, Some("隧道传输失败"));
@@ -444,6 +545,7 @@ async fn connect_via_http_proxy(
                 p_host, p_port
             )
         })?;
+    let _ = stream.set_nodelay(true);
 
     let req = format!(
         "CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
@@ -510,4 +612,40 @@ fn parse_host_port(authority: &str, default_port: u16) -> (String, u16) {
         }
     }
     (authority.to_string(), default_port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uri(raw: &str) -> hyper::Uri {
+        raw.parse().unwrap()
+    }
+
+    #[test]
+    fn local_endpoint_uri_respects_bound_ip_and_address_family() {
+        let lo_v4: SocketAddr = "127.0.0.1:17890".parse().unwrap();
+        let lo_v4_alt: SocketAddr = "127.0.0.2:17890".parse().unwrap();
+        let any_v4: SocketAddr = "0.0.0.0:17890".parse().unwrap();
+        let any_v6: SocketAddr = "[::]:17890".parse().unwrap();
+
+        assert!(is_local_endpoint_uri(&uri("/ca.crl"), lo_v4));
+        assert!(is_local_endpoint_uri(&uri("http://127.0.0.1:17890/ca.crl"), lo_v4));
+        assert!(is_local_endpoint_uri(&uri("http://localhost:17890/ca.crl"), lo_v4));
+        assert!(is_local_endpoint_uri(&uri("http://localhost.:17890/ca.crl"), lo_v4));
+
+        // Non-default loopback listener must not hijack localhost (127.0.0.1) traffic.
+        assert!(!is_local_endpoint_uri(&uri("http://localhost:17890/ca.crl"), lo_v4_alt));
+        assert!(is_local_endpoint_uri(&uri("http://127.0.0.2:17890/ca.crl"), lo_v4_alt));
+
+        // Wildcard listeners only match loopback addresses of the same address family.
+        assert!(is_local_endpoint_uri(&uri("http://127.0.0.1:17890/ca.crl"), any_v4));
+        assert!(!is_local_endpoint_uri(&uri("http://[::1]:17890/ca.crl"), any_v4));
+        assert!(is_local_endpoint_uri(&uri("http://[::1]:17890/ca.crl"), any_v6));
+        assert!(!is_local_endpoint_uri(&uri("http://127.0.0.1:17890/ca.crl"), any_v6));
+
+        // Wrong port or non-HTTP scheme must never match local endpoints.
+        assert!(!is_local_endpoint_uri(&uri("http://127.0.0.1:9999/ca.crl"), lo_v4));
+        assert!(!is_local_endpoint_uri(&uri("https://127.0.0.1:17890/ca.crl"), lo_v4));
+    }
 }
