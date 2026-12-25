@@ -235,15 +235,192 @@ async fn transparent_tls_handshake_failure_is_visible_without_http_status() {
 }
 
 #[tokio::test]
-async fn tls_eof_is_reported_as_a_closed_connection() {
+async fn idle_zero_byte_tls_close_does_not_pollute_history_while_partial_hello_eof_is_reported() {
     let fixture = Fixture::new();
     let (tx, rx) = watch::channel(false);
     let (addr, _, task) = fixture.transparent(rx).await;
-    let mut client = TcpStream::connect(addr).await.unwrap();
-    client.shutdown().await.unwrap();
+
+    // 1. Browser speculative preconnect closed cleanly with 0 bytes must NOT create a TLS failure entry.
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    idle.shutdown().await.unwrap();
+    drop(idle);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        fixture.engine.history.snapshot().is_empty(),
+        "0-byte speculative preconnect close should not record a TLS error, got: {:?}",
+        fixture.engine.history.snapshot()
+    );
+
+    // 2. Truncated ClientHello (sent partial TLS record then closed) MUST still be reported.
+    let mut partial = TcpStream::connect(addr).await.unwrap();
+    partial.write_all(&[22, 3, 1, 0, 100, 1]).await.unwrap();
+    partial.shutdown().await.unwrap();
     let event = first_history_event(&fixture).await;
     assert_eq!(event["route"], "tls");
     assert_eq!(event["error"], "客户端在 TLS 握手完成前关闭连接");
+    tx.send(true).unwrap();
+    join_server(task).await;
+}
+
+#[tokio::test]
+async fn forward_idle_zero_byte_connect_close_does_not_pollute_history_while_partial_and_post_hello_eof_are_reported() {
+    let fixture = Fixture::new();
+    let (tx, rx) = watch::channel(false);
+    let (addr, task) = fixture.forward(rx).await;
+
+    // 1. 0-byte idle CONNECT tunnel close must NOT pollute history.
+    {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_until(&mut client, b"\r\n\r\n")
+            .await
+            .starts_with(b"HTTP/1.1 200"));
+        client.shutdown().await.unwrap();
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            fixture.engine.history.snapshot().is_empty(),
+            "0-byte idle CONNECT tunnel close should not record a TLS error, got: {:?}",
+            fixture.engine.history.snapshot()
+        );
+    }
+
+    // 2. Partial ClientHello EOF must report pre-handshake close.
+    {
+        let mut partial = TcpStream::connect(addr).await.unwrap();
+        partial
+            .write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_until(&mut partial, b"\r\n\r\n")
+            .await
+            .starts_with(b"HTTP/1.1 200"));
+        partial.write_all(&[22, 3, 1, 0, 100, 1]).await.unwrap();
+        partial.shutdown().await.unwrap();
+        let event = first_history_event(&fixture).await;
+        assert_eq!(event["route"], "tls");
+        assert_eq!(event["error"], "客户端在 TLS 握手完成前关闭连接");
+        fixture.engine.history.clear();
+    }
+
+    // 3. Full ClientHello followed by abrupt EOF after receiving server Certificate (Schannel/Node untrusted CA pattern)
+    // must hint at untrusted Root CA.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_until(&mut tcp, b"\r\n\r\n")
+            .await
+            .starts_with(b"HTTP/1.1 200"));
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let mut conn = rustls::ClientConnection::new(
+            client_cfg,
+            rustls_pki_types::ServerName::try_from("github.com").unwrap(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        conn.write_tls(&mut hello).unwrap();
+        tcp.write_all(&hello).await.unwrap();
+        // Wait for server to send ServerHello + Certificate, then close without sending Finished/Alert.
+        let mut server_flight = [0u8; 256];
+        let n = timeout(LIMIT, tcp.read(&mut server_flight))
+            .await
+            .expect("server did not respond to ClientHello")
+            .unwrap();
+        assert!(n > 0);
+        tcp.shutdown().await.unwrap();
+        drop(tcp);
+
+        let event = first_history_event(&fixture).await;
+        assert_eq!(event["route"], "tls");
+        assert!(
+            event["error"].as_str().unwrap_or("").contains("Root CA"),
+            "post-ClientHello EOF should hint at Root CA rejection, got: {event}"
+        );
+    }
+
+    tx.send(true).unwrap();
+    join_server(task).await;
+}
+
+#[tokio::test]
+async fn forward_connect_tunnels_support_tls_session_resumption() {
+    let fixture = Fixture::new();
+    let (tx, rx) = watch::channel(false);
+    let (addr, task) = fixture.forward(rx).await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(fixture.ca.ca_cert_pem())) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+    // First TLS connection establishes session & receives TLS 1.3 NewSessionTicket.
+    // Use an authority-userinfo request so the proxy responds locally (403) without any external network access.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_until(&mut tcp, b"\r\n\r\n")
+            .await
+            .starts_with(b"HTTP/1.1 200"));
+        let mut tls = connector
+            .connect(
+                rustls_pki_types::ServerName::try_from("github.com").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls.write_all(
+            b"GET http://synthetic:unused@github.com/org/repo HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let response = read_until(&mut tls, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 403"),
+            "expected local 403 without hitting upstream network, got: {}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+
+    // Second TLS connection on a new CONNECT tunnel must resume the session (shared ticketer/cache).
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_until(&mut tcp, b"\r\n\r\n")
+            .await
+            .starts_with(b"HTTP/1.1 200"));
+        let tls = connector
+            .connect(
+                rustls_pki_types::ServerName::try_from("github.com").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tls.get_ref().1.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed),
+            "second CONNECT tunnel should resume TLS session via shared CertAuthority ticketer/cache"
+        );
+    }
+
     tx.send(true).unwrap();
     join_server(task).await;
 }

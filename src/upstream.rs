@@ -4,14 +4,17 @@ use crate::router::{RewriteMatch, Router};
 use crate::stats::ProxyStats;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
+use dashmap::DashMap;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, BodyStream, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use rand::Rng;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::Client;
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,6 +45,7 @@ struct NodeState {
 
 pub struct UpstreamEngine {
     client: Client,
+    direct_client: Client,
     cfg: XgetConfig,
     nodes: Vec<NodeState>,
     next_node_idx: AtomicUsize,
@@ -54,7 +58,7 @@ pub struct UpstreamEngine {
 
 impl UpstreamEngine {
     pub fn new(cfg: XgetConfig, router: Arc<Router>, stats: Arc<ProxyStats>) -> Result<Self> {
-        Self::new_with_history(cfg, router, stats, Arc::new(HistoryStore::default()))
+        Self::new_with_options(cfg, router, stats, Arc::new(HistoryStore::default()), None)
     }
 
     pub fn new_with_history(
@@ -62,6 +66,16 @@ impl UpstreamEngine {
         router: Arc<Router>,
         stats: Arc<ProxyStats>,
         history: Arc<HistoryStore>,
+    ) -> Result<Self> {
+        Self::new_with_options(cfg, router, stats, history, None)
+    }
+
+    pub fn new_with_options(
+        cfg: XgetConfig,
+        router: Arc<Router>,
+        stats: Arc<ProxyStats>,
+        history: Arc<HistoryStore>,
+        passthrough_proxy: Option<String>,
     ) -> Result<Self> {
         if cfg.nodes.is_empty() {
             return Err(anyhow!(
@@ -83,12 +97,51 @@ impl UpstreamEngine {
             .filter(|s| !s.trim().is_empty())
         {
             let proxy = reqwest::Proxy::all(proxy_url)?;
-            builder = builder.proxy(proxy);
+            builder = builder.no_proxy().proxy(proxy);
         } else {
             builder = builder.no_proxy();
         }
 
         let client = builder.build()?;
+
+        let mut direct_builder = Client::builder()
+            .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_keepalive(Duration::from_secs(30));
+
+        if let Some(proxy_url) = passthrough_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed_proxy = Url::parse(proxy_url)?;
+            anyhow::ensure!(
+                matches!(parsed_proxy.scheme(), "http" | "https"),
+                "passthrough_proxy must use http:// or https:// scheme"
+            );
+            anyhow::ensure!(
+                parsed_proxy.host_str().is_some(),
+                "passthrough_proxy URL is missing a host"
+            );
+            let proxy = reqwest::Proxy::custom(move |target_url| {
+                if target_url
+                    .host_str()
+                    .is_some_and(is_loopback_host_literal)
+                {
+                    None
+                } else {
+                    Some(parsed_proxy.clone())
+                }
+            });
+            direct_builder = direct_builder.no_proxy().proxy(proxy);
+        } else {
+            direct_builder = direct_builder
+                .no_proxy()
+                .dns_resolver(Arc::new(BypassLoopbackDns::new()));
+        }
+
+        let direct_client = direct_builder.build()?;
 
         let nodes = cfg
             .nodes
@@ -102,6 +155,7 @@ impl UpstreamEngine {
         let max_conc = cfg.max_concurrency.max(1);
         Ok(Self {
             client,
+            direct_client,
             cfg,
             nodes,
             next_node_idx: AtomicUsize::new(0),
@@ -139,20 +193,33 @@ impl UpstreamEngine {
             .map(|pq| pq.as_str().to_owned())
             .unwrap_or_else(|| "/".to_owned());
 
-        let (route, response) = if let Some(matched) = self.router.rewrite(host, &path_and_query) {
-            // Check the original headers, before hop-by-hop filtering or reading the body.
-            // Even a credential named by Connection must fail closed, not disappear silently.
-            if req
+        let (route, response) = if has_authority_userinfo(req.uri(), req.headers()) {
+            ("blocked", credential_policy_response())
+        } else if let Some(matched) = self.router.rewrite(host, &path_and_query) {
+            // Check the original headers before hop-by-hop filtering or reading the body.
+            // Requests carrying credentials, sensitive URLs, or non-public request shapes must
+            // NEVER be sent to an Xget node — transparently bypass Xget and forward directly
+            // to the genuine origin instead of returning 403.
+            let xget_eligible = req
                 .headers()
                 .keys()
-                .any(|name| !public_request_header(name.as_str()))
-                || sensitive_request_url(req.uri(), req.headers())
-                || !anonymous_request_shape(req.method(), req.uri().path(), req.headers())
-            {
-                ("blocked", credential_policy_response())
+                .all(|name| public_request_header(name.as_str()))
+                && !sensitive_request_url(req.uri(), req.headers(), &matched.platform_key)
+                && anonymous_request_shape(req.method(), req.uri().path(), req.headers());
+            if xget_eligible {
+                self.forward_via_xget(req, matched, scheme).await
             } else {
-                self.stats.requests_xget.fetch_add(1, Ordering::Relaxed);
-                ("xget", self.forward_via_xget(req, matched, scheme).await)
+                self.stats
+                    .requests_passthrough
+                    .fetch_add(1, Ordering::Relaxed);
+                let direct_url = format!("{}://{}{}", scheme, host, path_and_query);
+                debug!(
+                    method = %method,
+                    host = %host,
+                    platform = %matched.platform_key,
+                    "request requires direct origin (credentials, sensitive URL, or non-public body); bypassing xget"
+                );
+                ("direct", self.forward_direct(req, &direct_url).await)
             }
         } else {
             // Host was intercepted (e.g. crates.io or github.com edge case) but path is not
@@ -174,10 +241,10 @@ impl UpstreamEngine {
         target_url: &str,
     ) -> Response<BoxBody> {
         let (parts, body) = req.into_parts();
-        let headers = filter_request_headers(&parts.headers, &self.cfg.default_user_agent);
+        let headers = filter_direct_request_headers(&parts.headers, &self.cfg.default_user_agent);
         let req_body = incoming_to_reqwest_stream(body);
 
-        let mut rb = self.client.request(parts.method.clone(), target_url);
+        let mut rb = self.direct_client.request(parts.method.clone(), target_url);
         rb = rb.headers(headers).body(req_body);
 
         match tokio::time::timeout(
@@ -204,7 +271,7 @@ impl UpstreamEngine {
         req: Request<Incoming>,
         matched: RewriteMatch,
         orig_scheme: &str,
-    ) -> Response<BoxBody> {
+    ) -> (&'static str, Response<BoxBody>) {
         let (parts, incoming_body) = req.into_parts();
         let method = parts.method;
         let headers = filter_request_headers(&parts.headers, &self.cfg.default_user_agent);
@@ -243,23 +310,27 @@ impl UpstreamEngine {
                 let collect_res = match collect_res {
                     Ok(res) => res,
                     Err(_) => {
-                        return text_response(
-                            StatusCode::REQUEST_TIMEOUT,
-                            "request body read timed out",
+                        return (
+                            "xget",
+                            text_response(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "request body read timed out",
+                            ),
                         );
                     }
                 };
                 match collect_res {
                     Ok(CollectedBody::Full(b)) => {
                         if method != Method::POST && !b.is_empty() {
-                            return credential_policy_response();
+                            return ("blocked", credential_policy_response());
                         }
                         Some(b)
                     }
                     Ok(CollectedBody::Overflow(prefix, rest)) => {
                         if method != Method::POST {
-                            return credential_policy_response();
+                            return ("blocked", credential_policy_response());
                         }
+                        self.stats.requests_xget.fetch_add(1, Ordering::Relaxed);
                         // Exceeded buffer limit — stream once without retries
                         let node_idx = self.pick_node().await;
                         let node_base = self.nodes[node_idx].base_url.clone();
@@ -283,48 +354,65 @@ impl UpstreamEngine {
                             .request(method, &target_url)
                             .headers(headers)
                             .body(reqwest::Body::wrap_stream(stream));
-                        return match tokio::time::timeout(
-                            Duration::from_secs(self.cfg.request_timeout_secs),
-                            rb.send(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(resp)) => {
-                                let status = resp.status();
-                                if is_retryable_status(status) {
-                                    if status == StatusCode::TOO_MANY_REQUESTS {
-                                        self.stats.rate_limited_429.fetch_add(1, Ordering::Relaxed);
+                        return (
+                            "xget",
+                            match tokio::time::timeout(
+                                Duration::from_secs(self.cfg.request_timeout_secs),
+                                rb.send(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(resp)) => {
+                                    let status = resp.status();
+                                    if is_retryable_status(status) {
+                                        if status == StatusCode::TOO_MANY_REQUESTS {
+                                            self.stats
+                                                .rate_limited_429
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        let backoff = parse_retry_after(resp.headers())
+                                            .unwrap_or_else(|| self.compute_backoff(0));
+                                        self.mark_node_cooldown(node_idx, backoff).await;
                                     }
-                                    let backoff = parse_retry_after(resp.headers())
-                                        .unwrap_or_else(|| self.compute_backoff(0));
-                                    self.mark_node_cooldown(node_idx, backoff).await;
+                                    build_downstream_response(
+                                        resp,
+                                        Some((&node_base, &matched, orig_scheme)),
+                                        Some(&self.nodes[node_idx].base_url),
+                                    )
                                 }
-                                build_downstream_response(
-                                    resp,
-                                    Some((&node_base, &matched, orig_scheme)),
-                                    Some(&self.nodes[node_idx].base_url),
-                                )
-                            }
-                            Ok(Err(e)) => {
-                                self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
-                                self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                                text_response(StatusCode::BAD_GATEWAY, format!("xget error: {}", e))
-                            }
-                            Err(_) => {
-                                self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
-                                self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                                text_response(StatusCode::GATEWAY_TIMEOUT, "xget request timed out")
-                            }
-                        };
+                                Ok(Err(e)) => {
+                                    self.mark_node_cooldown(node_idx, self.compute_backoff(0))
+                                        .await;
+                                    self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                                    text_response(
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("xget error: {}", e),
+                                    )
+                                }
+                                Err(_) => {
+                                    self.mark_node_cooldown(node_idx, self.compute_backoff(0))
+                                        .await;
+                                    self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                                    text_response(
+                                        StatusCode::GATEWAY_TIMEOUT,
+                                        "xget request timed out",
+                                    )
+                                }
+                            },
+                        );
                     }
                     Err(e) => {
-                        return text_response(
-                            StatusCode::BAD_REQUEST,
-                            format!("failed to read request body: {}", e),
+                        return (
+                            "xget",
+                            text_response(
+                                StatusCode::BAD_REQUEST,
+                                format!("failed to read request body: {}", e),
+                            ),
                         );
                     }
                 }
             } else {
+                self.stats.requests_xget.fetch_add(1, Ordering::Relaxed);
                 // Large known Content-Length — stream directly once
                 let node_idx = self.pick_node().await;
                 let node_base = self.nodes[node_idx].base_url.clone();
@@ -335,41 +423,47 @@ impl UpstreamEngine {
                     .request(method, &target_url)
                     .headers(headers)
                     .body(incoming_to_reqwest_stream(incoming_body));
-                return match tokio::time::timeout(
-                    Duration::from_secs(self.cfg.request_timeout_secs),
-                    rb.send(),
-                )
-                .await
-                {
-                    Ok(Ok(resp)) => {
-                        let status = resp.status();
-                        if is_retryable_status(status) {
-                            if status == StatusCode::TOO_MANY_REQUESTS {
-                                self.stats.rate_limited_429.fetch_add(1, Ordering::Relaxed);
+                return (
+                    "xget",
+                    match tokio::time::timeout(
+                        Duration::from_secs(self.cfg.request_timeout_secs),
+                        rb.send(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => {
+                            let status = resp.status();
+                            if is_retryable_status(status) {
+                                if status == StatusCode::TOO_MANY_REQUESTS {
+                                    self.stats.rate_limited_429.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let backoff = parse_retry_after(resp.headers())
+                                    .unwrap_or_else(|| self.compute_backoff(0));
+                                self.mark_node_cooldown(node_idx, backoff).await;
                             }
-                            let backoff = parse_retry_after(resp.headers())
-                                .unwrap_or_else(|| self.compute_backoff(0));
-                            self.mark_node_cooldown(node_idx, backoff).await;
+                            build_downstream_response(
+                                resp,
+                                Some((&node_base, &matched, orig_scheme)),
+                                Some(&node_base),
+                            )
                         }
-                        build_downstream_response(
-                            resp,
-                            Some((&node_base, &matched, orig_scheme)),
-                            Some(&node_base),
-                        )
-                    }
-                    Ok(Err(e)) => {
-                        self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
-                        self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                        text_response(StatusCode::BAD_GATEWAY, format!("xget error: {}", e))
-                    }
-                    Err(_) => {
-                        self.mark_node_cooldown(node_idx, self.compute_backoff(0)).await;
-                        self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                        text_response(StatusCode::GATEWAY_TIMEOUT, "xget request timed out")
-                    }
-                };
+                        Ok(Err(e)) => {
+                            self.mark_node_cooldown(node_idx, self.compute_backoff(0))
+                                .await;
+                            self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                            text_response(StatusCode::BAD_GATEWAY, format!("xget error: {}", e))
+                        }
+                        Err(_) => {
+                            self.mark_node_cooldown(node_idx, self.compute_backoff(0))
+                                .await;
+                            self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                            text_response(StatusCode::GATEWAY_TIMEOUT, "xget request timed out")
+                        }
+                    },
+                );
             };
 
+        self.stats.requests_xget.fetch_add(1, Ordering::Relaxed);
         let body_bytes = buffered_body.unwrap_or_default();
         let max_attempts = self.cfg.max_retries + 1;
         let mut last_err_msg = String::new();
@@ -433,10 +527,13 @@ impl UpstreamEngine {
                             continue;
                         }
                         // Out of retries — return the upstream status response as-is
-                        return build_downstream_response(
-                            resp,
-                            Some((&node_base, &matched, orig_scheme)),
-                            Some(&node_base),
+                        return (
+                            "xget",
+                            build_downstream_response(
+                                resp,
+                                Some((&node_base, &matched, orig_scheme)),
+                                Some(&node_base),
+                            ),
                         );
                     }
 
@@ -448,10 +545,13 @@ impl UpstreamEngine {
                         node = %node_base,
                         "xget proxied"
                     );
-                    return build_downstream_response(
-                        resp,
-                        Some((&node_base, &matched, orig_scheme)),
-                        Some(&node_base),
+                    return (
+                        "xget",
+                        build_downstream_response(
+                            resp,
+                            Some((&node_base, &matched, orig_scheme)),
+                            Some(&node_base),
+                        ),
                     );
                 }
                 Ok(Err(e)) => {
@@ -489,9 +589,12 @@ impl UpstreamEngine {
         }
 
         self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-        text_response(
-            StatusCode::BAD_GATEWAY,
-            format!("all xget upstream attempts failed: {}", last_err_msg),
+        (
+            "xget",
+            text_response(
+                StatusCode::BAD_GATEWAY,
+                format!("all xget upstream attempts failed: {}", last_err_msg),
+            ),
         )
     }
 
@@ -654,15 +757,59 @@ fn hop_by_hop_names(headers: &HeaderMap) -> HashSet<String> {
     set
 }
 
+/// Non-credential client metadata headers (browser navigation, client hints, package-manager
+/// telemetry) accepted on anonymous requests and stripped before forwarding to Xget nodes.
+fn stripped_client_metadata_header(name: &str) -> bool {
+    matches!(
+        name,
+        "referer"
+            | "origin"
+            | "upgrade-insecure-requests"
+            | "priority"
+            | "dnt"
+            | "sec-gpc"
+            | "purpose"
+            | "sec-purpose"
+            | "save-data"
+            | "dpr"
+            | "viewport-width"
+            | "width"
+            | "sec-fetch-mode"
+            | "sec-fetch-site"
+            | "sec-fetch-dest"
+            | "sec-fetch-user"
+            | "sec-ch-ua"
+            | "sec-ch-ua-mobile"
+            | "sec-ch-ua-platform"
+            | "sec-ch-ua-arch"
+            | "sec-ch-ua-bitness"
+            | "sec-ch-ua-form-factors"
+            | "sec-ch-ua-full-version"
+            | "sec-ch-ua-full-version-list"
+            | "sec-ch-ua-model"
+            | "sec-ch-ua-platform-version"
+            | "sec-ch-ua-wow64"
+            | "sec-ch-prefers-color-scheme"
+            | "sec-ch-prefers-reduced-motion"
+            | "npm-command"
+            | "npm-in-ci"
+            | "npm-scope"
+            | "npm-session"
+            | "pacote-version"
+            | "pacote-req-type"
+            | "pacote-pkg-id"
+    )
+}
+
 /// Xget is an anonymous-content transport, including for user-configured nodes.
-/// An allowlist rejects unknown/custom credential headers rather than guessing every API-key name.
-/// These protocol headers may still contain user-chosen data; this is not a general DLP filter.
+/// An allowlist keeps unknown/custom credential headers off Xget nodes (routing them direct instead).
 fn public_request_header(name: &str) -> bool {
     matches!(
         name,
         "host"
             | "user-agent"
             | "accept"
+            | "accept-charset"
             | "accept-encoding"
             | "accept-language"
             | "cache-control"
@@ -684,15 +831,7 @@ fn public_request_header(name: &str) -> bool {
             | "transfer-encoding"
             | "te"
             | "trailer"
-            | "sec-fetch-mode"
-            | "sec-fetch-site"
-            | "sec-fetch-dest"
-            | "sec-fetch-user"
-            | "sec-ch-ua"
-            | "sec-ch-ua-mobile"
-            | "sec-ch-ua-platform"
-            | "referer"
-    )
+    ) || stripped_client_metadata_header(name)
 }
 
 /// Deliberately support only bodyless downloads and anonymous Git fetch negotiation.
@@ -763,39 +902,132 @@ fn decoded_policy_path(path: &str) -> String {
     decoded.to_ascii_lowercase()
 }
 
-fn sensitive_request_url(uri: &hyper::Uri, headers: &HeaderMap) -> bool {
-    if uri.authority().is_some_and(|a| a.as_str().contains('@'))
+fn has_authority_userinfo(uri: &hyper::Uri, headers: &HeaderMap) -> bool {
+    uri.authority().is_some_and(|a| a.as_str().contains('@'))
         || headers
             .get(hyper::header::HOST)
             .is_some_and(|v| v.as_bytes().contains(&b'@'))
-    {
+}
+
+fn has_path_traversal(decoded_path: &str) -> bool {
+    decoded_path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn has_segments_before(path: &str, marker: &str, min_segments: usize) -> bool {
+    let Some((prefix, _)) = path.split_once(marker) else {
+        return false;
+    };
+    prefix.split('/').filter(|s| !s.is_empty()).count() >= min_segments
+}
+
+fn is_public_content_path(platform_key: &str, decoded_path: &str) -> bool {
+    if has_path_traversal(decoded_path) {
+        return false;
+    }
+    match platform_key {
+        "gh-raw" | "pypi-files" => true,
+        "gh" | "gist" => {
+            has_segments_before(decoded_path, "/releases/download/", 2)
+                || has_segments_before(decoded_path, "/releases/latest/download/", 2)
+                || has_segments_before(decoded_path, "/archive/", 2)
+                || has_segments_before(decoded_path, "/raw/", 2)
+                || has_segments_before(decoded_path, "/blob/", 2)
+                || (decoded_path.ends_with("/info/refs")
+                    && has_segments_before(decoded_path, "/info/refs", 2))
+                || (decoded_path.ends_with("/git-upload-pack")
+                    && has_segments_before(decoded_path, "/git-upload-pack", 2))
+        }
+        "gl" | "gitea" | "codeberg" => {
+            has_segments_before(decoded_path, "/releases/download/", 2)
+                || has_segments_before(decoded_path, "/releases/latest/download/", 2)
+                || has_segments_before(decoded_path, "/archive/", 2)
+                || has_segments_before(decoded_path, "/raw/", 2)
+                || has_segments_before(decoded_path, "/blob/", 2)
+                || has_segments_before(decoded_path, "/-/releases/", 2)
+                || has_segments_before(decoded_path, "/-/archive/", 2)
+                || has_segments_before(decoded_path, "/-/raw/", 2)
+                || has_segments_before(decoded_path, "/-/blob/", 2)
+                || (decoded_path.ends_with("/info/refs")
+                    && has_segments_before(decoded_path, "/info/refs", 2))
+                || (decoded_path.ends_with("/git-upload-pack")
+                    && has_segments_before(decoded_path, "/git-upload-pack", 2))
+        }
+        "hf" => {
+            has_segments_before(decoded_path, "/resolve/", 2)
+                || has_segments_before(decoded_path, "/raw/", 2)
+        }
+        "crates" => {
+            decoded_path.starts_with("/api/v1/crates/") && decoded_path.ends_with("/download")
+        }
+        "pypi" => {
+            decoded_path.starts_with("/simple/")
+                || (decoded_path.starts_with("/pypi/") && decoded_path.ends_with("/json"))
+        }
+        "npm" => {
+            // npm auth/token/session endpoints live under `/-/` or `/_...` (e.g. `/-/v1/login`,
+            // `/-/npm/v1/tokens`, `/-/user/token/...`, `/_session`). Never treat them as public.
+            if decoded_path.starts_with("/-/") || decoded_path.starts_with("/_") {
+                return false;
+            }
+            // Public tarball: `/<pkg>/-/<file>.tgz` or `/@scope/<pkg>/-/<file>.tgz`
+            if decoded_path.ends_with(".tgz") && has_segments_before(decoded_path, "/-/", 1) {
+                return true;
+            }
+            // Public packument metadata: `/<pkg>` or `/@scope/<pkg>`
+            let segs: Vec<&str> = decoded_path.split('/').filter(|s| !s.is_empty()).collect();
+            match segs.as_slice() {
+                [pkg] => !pkg.starts_with(['-', '_', '.']),
+                [scope, pkg] => {
+                    scope.starts_with('@')
+                        && scope.len() > 1
+                        && !pkg.starts_with(['-', '_', '.'])
+                }
+                _ => false,
+            }
+        }
+        "golang" => decoded_path.contains("/@v/") || decoded_path.ends_with("/@latest"),
+        _ => false,
+    }
+}
+
+fn sensitive_request_url(uri: &hyper::Uri, headers: &HeaderMap, platform_key: &str) -> bool {
+    if has_authority_userinfo(uri, headers) {
         return true;
     }
     let path = decoded_policy_path(uri.path());
+    // npm registry internal/auth endpoints (`/-/v1/login`, `/-/npm/v1/tokens`, `/-/whoami`,
+    // `/-/user/...`, `/_session`, `/_users/...`) are never public package downloads.
+    if platform_key == "npm" && (path.starts_with("/-/") || path.starts_with("/_")) {
+        return true;
+    }
+    let public_content = is_public_content_path(platform_key, &path);
     if path.split(['/', '\\', ';']).any(|segment| {
-        matches!(
-            segment,
-            "auth"
-                | "oauth"
-                | "oauth2"
-                | "login"
-                | "logout"
-                | "signin"
-                | "sign_in"
-                | "signout"
-                | "sign_out"
-                | "session"
-                | "sessions"
-                | "token"
-                | "tokens"
-                | "authenticate"
-                | "authentication"
-                | "authorize"
-                | "authorization"
-                | "git-receive-pack"
-        ) || segment
-            .split_once('=')
-            .is_some_and(|(key, _)| sensitive_parameter(key))
+        segment == "git-receive-pack"
+            || (!public_content
+                && matches!(
+                    segment,
+                    "auth"
+                        | "oauth"
+                        | "oauth2"
+                        | "login"
+                        | "logout"
+                        | "signin"
+                        | "sign_in"
+                        | "signout"
+                        | "sign_out"
+                        | "session"
+                        | "_session"
+                        | "sessions"
+                        | "token"
+                        | "tokens"
+                        | "authenticate"
+                        | "authentication"
+                        | "authorize"
+                        | "authorization"
+                ))
+            || segment
+                .split_once('=')
+                .is_some_and(|(key, _)| sensitive_parameter(key))
     }) {
         return true;
     }
@@ -812,10 +1044,9 @@ fn sensitive_request_url(uri: &hyper::Uri, headers: &HeaderMap) -> bool {
 fn credential_policy_response() -> Response<BoxBody> {
     let mut response = text_response(
         StatusCode::FORBIDDEN,
-        "Xget credential isolation: only anonymous public-content requests are allowed. \
-         Credential headers, sensitive URLs, authentication endpoints and non-public request bodies \
-         are rejected locally; nothing was sent to an Xget node. Disable this route and use a \
-         separately configured direct connection for authenticated traffic.",
+        "Xget credential isolation: requests with embedded URL authority credentials \
+         (user:pass@host) or unexpected GET/HEAD request bodies are rejected locally; \
+         nothing was sent to an Xget node.",
     );
     response.headers_mut().insert(
         hyper::header::CACHE_CONTROL,
@@ -831,8 +1062,30 @@ fn filter_request_headers(src: &HeaderMap, default_ua: &str) -> HeaderMap {
 
     for (name, val) in src {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "host" || skip.contains(&lower)
-            || matches!(lower.as_str(), "referer" | "sec-fetch-mode" | "sec-fetch-site" | "sec-fetch-dest" | "sec-fetch-user" | "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform") {
+        if lower == "host" || skip.contains(&lower) || stripped_client_metadata_header(&lower) {
+            continue;
+        }
+        if lower == "user-agent" {
+            has_ua = true;
+        }
+        dst.append(name.clone(), val.clone());
+    }
+    if !has_ua {
+        if let Ok(v) = HeaderValue::from_str(default_ua) {
+            dst.insert(hyper::header::USER_AGENT, v);
+        }
+    }
+    dst
+}
+
+fn filter_direct_request_headers(src: &HeaderMap, default_ua: &str) -> HeaderMap {
+    let skip = hop_by_hop_names(src);
+    let mut dst = HeaderMap::new();
+    let mut has_ua = false;
+
+    for (name, val) in src {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "host" || skip.contains(&lower) {
             continue;
         }
         if lower == "user-agent" {
@@ -954,4 +1207,315 @@ fn rewrite_location_back(
         return Some(format!("/{}", rest));
     }
     None
+}
+
+fn is_loopback_host_literal(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+const MAX_BYPASS_DNS_CACHE_ENTRIES: usize = 256;
+
+/// DNS resolver for direct origin connections.
+/// When Mode B's managed `/etc/hosts` maps an intercepted domain (e.g. `github.com`) to a
+/// loopback IP (`127.0.0.2`), OS `lookup_host` returns only loopback addresses. This resolver
+/// detects that self-loop and resolves real upstream IPs directly over UDP DNS (with TTL caching)
+/// so direct fallback works seamlessly in Mode B without ever looping back into xget-proxy.
+struct BypassLoopbackDns {
+    cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
+}
+
+impl BypassLoopbackDns {
+    fn new() -> Self {
+        Self {
+            cache: Arc::new(DashMap::new()),
+        }
+    }
+}
+
+fn is_routable_direct_ip(ip: &IpAddr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified()
+}
+
+impl Resolve for BypassLoopbackDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let cache = self.cache.clone();
+        Box::pin(async move {
+            if is_loopback_host_literal(&host) {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                    .collect();
+                let iter: Addrs = Box::new(addrs.into_iter());
+                return Ok(iter);
+            }
+
+            if let Ok(os_addrs) = tokio::net::lookup_host((host.as_str(), 0)).await {
+                let routable: Vec<SocketAddr> = os_addrs
+                    .filter(|a| is_routable_direct_ip(&a.ip()))
+                    .collect();
+                if !routable.is_empty() {
+                    let iter: Addrs = Box::new(routable.into_iter());
+                    return Ok(iter);
+                }
+            }
+
+            let cache_key = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let now = Instant::now();
+            if let Some(entry) = cache.get(&cache_key) {
+                if now < entry.1 && !entry.0.is_empty() {
+                    let addrs: Vec<SocketAddr> = entry
+                        .0
+                        .iter()
+                        .copied()
+                        .map(|ip| SocketAddr::new(ip, 0))
+                        .collect();
+                    let iter: Addrs = Box::new(addrs.into_iter());
+                    return Ok(iter);
+                }
+            }
+
+            let (bypassed, ttl) = resolve_host_via_udp_dns(&host).await;
+            if !bypassed.is_empty() {
+                if cache.len() >= MAX_BYPASS_DNS_CACHE_ENTRIES {
+                    cache.retain(|_, (_, expires)| *expires > now);
+                    if cache.len() >= MAX_BYPASS_DNS_CACHE_ENTRIES {
+                        cache.clear();
+                    }
+                }
+                cache.insert(cache_key, (bypassed.clone(), now + ttl));
+                let iter: Addrs = Box::new(
+                    bypassed
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, 0)),
+                );
+                return Ok(iter);
+            }
+
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!(
+                    "direct origin DNS resolution for {host} yielded only loopback/unspecified addresses; refusing to loop"
+                ),
+            )) as Box<dyn std::error::Error + Send + Sync>)
+        })
+    }
+}
+
+async fn query_single_udp_dns(host: &str, server: &str, qtype: u16) -> Option<(Vec<IpAddr>, Duration)> {
+    let tx_id: u16 = rand::random();
+    let query = encode_dns_query(host, tx_id, qtype)?;
+    let bind_addr = if server.starts_with('[') { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+    // connect() binds the socket to this specific DNS server so stray packets from other peers are dropped.
+    sock.connect(server).await.ok()?;
+    sock.send(&query).await.ok()?;
+    let mut buf = [0u8; 512];
+    let len = tokio::time::timeout(Duration::from_millis(1500), sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let (ips, ttl) = parse_dns_response(&buf[..len], tx_id);
+    if ips.is_empty() {
+        None
+    } else {
+        Some((ips, ttl))
+    }
+}
+
+async fn resolve_host_via_udp_dns(host: &str) -> (Vec<IpAddr>, Duration) {
+    // Query two geographically diverse resolvers concurrently per wave so both CN and global
+    // networks get fast responses while capping worst-case blocked-UDP timeout at ~3s instead of 8s.
+    const WAVES: [[(&str, u16); 2]; 2] = [
+        [("223.5.5.5:53", 1), ("1.1.1.1:53", 1)],
+        [("119.29.29.29:53", 1), ("8.8.8.8:53", 1)],
+    ];
+    for [(s1, q1), (s2, q2)] in WAVES {
+        let f1 = query_single_udp_dns(host, s1, q1);
+        let f2 = query_single_udp_dns(host, s2, q2);
+        tokio::pin!(f1);
+        tokio::pin!(f2);
+        let first = tokio::select! {
+            res = &mut f1 => (res, false),
+            res = &mut f2 => (res, true),
+        };
+        if let Some(found) = first.0 {
+            return found;
+        }
+        let second = if first.1 { f1.await } else { f2.await };
+        if let Some(found) = second {
+            return found;
+        }
+    }
+    // IPv6-only fallback when all IPv4 UDP resolvers are unreachable.
+    if let Some(found) = query_single_udp_dns(host, "[2606:4700:4700::1111]:53", 28).await {
+        return found;
+    }
+    (Vec::new(), Duration::from_secs(60))
+}
+
+fn encode_dns_query(host: &str, tx_id: u16, qtype: u16) -> Option<Vec<u8>> {
+    let host = host.trim().trim_end_matches('.');
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    let mut packet = Vec::with_capacity(host.len() + 20);
+    packet.extend_from_slice(&tx_id.to_be_bytes());
+    packet.extend_from_slice(&[0x01, 0x00]); // RD=1
+    packet.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+    packet.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return None;
+        }
+        packet.push(label.len() as u8);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0);
+    packet.extend_from_slice(&qtype.to_be_bytes());
+    packet.extend_from_slice(&[0x00, 0x01]); // QCLASS=IN
+    Some(packet)
+}
+
+fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
+    let mut jumps = 0;
+    loop {
+        let len = *packet.get(offset)?;
+        if len == 0 {
+            return Some(offset + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            // Compression pointer takes 2 bytes and terminates the name at this offset.
+            packet.get(offset + 1)?;
+            return Some(offset + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        offset = offset.checked_add(1 + len as usize)?;
+        if offset > packet.len() {
+            return None;
+        }
+        jumps += 1;
+        if jumps > 128 {
+            return None;
+        }
+    }
+}
+
+fn parse_dns_response(packet: &[u8], expected_tx_id: u16) -> (Vec<IpAddr>, Duration) {
+    let default_ttl = Duration::from_secs(60);
+    if packet.len() < 12 {
+        return (Vec::new(), default_ttl);
+    }
+    let tx_id = u16::from_be_bytes([packet[0], packet[1]]);
+    if tx_id != expected_tx_id {
+        return (Vec::new(), default_ttl);
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let is_response = (flags & 0x8000) != 0;
+    let rcode = flags & 0x000F;
+    if !is_response || rcode != 0 {
+        return (Vec::new(), default_ttl);
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+    let mut offset = 12;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(packet, offset) else {
+            return (Vec::new(), default_ttl);
+        };
+        offset = next.saturating_add(4);
+        if offset > packet.len() {
+            return (Vec::new(), default_ttl);
+        }
+    }
+    let mut ips = Vec::new();
+    let mut min_ttl_secs: Option<u32> = None;
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(packet, offset) else {
+            break;
+        };
+        offset = next;
+        if offset + 10 > packet.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        let ttl = u32::from_be_bytes([
+            packet[offset + 4],
+            packet[offset + 5],
+            packet[offset + 6],
+            packet[offset + 7],
+        ]);
+        let rdlength = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
+        offset += 10;
+        if offset + rdlength > packet.len() {
+            break;
+        }
+        let rdata = &packet[offset..offset + rdlength];
+        offset += rdlength;
+        if rclass == 1 && rtype == 1 && rdlength == 4 {
+            let ip = IpAddr::V4(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]));
+            if is_routable_direct_ip(&ip) {
+                ips.push(ip);
+                min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |cur| cur.min(ttl)));
+            }
+        } else if rclass == 1 && rtype == 28 && rdlength == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(rdata);
+            let ip = IpAddr::V6(Ipv6Addr::from(octets));
+            if is_routable_direct_ip(&ip) {
+                ips.push(ip);
+                min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |cur| cur.min(ttl)));
+            }
+        }
+    }
+    let cache_ttl = Duration::from_secs(u64::from(min_ttl_secs.unwrap_or(60).clamp(30, 300)));
+    (ips, cache_ttl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_parser_extracts_routable_a_and_aaaa_records_and_filters_loopback_and_unspecified() {
+        let tx_id = 0x1234;
+        let query = encode_dns_query("github.com", tx_id, 1).unwrap();
+        let mut resp = query.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[6] = 0x00;
+        resp[7] = 0x05; // ANCOUNT=5
+        // Answer 1: loopback 127.0.0.2 (must be filtered out)
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 127, 0, 0, 2]);
+        // Answer 2: unspecified 0.0.0.0 (must be filtered out)
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0]);
+        // Answer 3: real public IPv4 140.82.114.4 with TTL=45
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 45, 0, 4, 140, 82, 114, 4]);
+        // Answer 4: unspecified IPv6 :: (must be filtered out)
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0, 0, 0, 60, 0, 16]);
+        resp.extend_from_slice(&[0u8; 16]);
+        // Answer 5: real public IPv6 2606:50c0:8000::153 with TTL=120
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0, 0, 0, 120, 0, 16]);
+        resp.extend_from_slice(&[0x26, 0x06, 0x50, 0xc0, 0x80, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x53]);
+        let (ips, ttl) = parse_dns_response(&resp, tx_id);
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(140, 82, 114, 4)),
+                IpAddr::V6("2606:50c0:8000::153".parse().unwrap()),
+            ]
+        );
+        assert_eq!(ttl, Duration::from_secs(45));
+    }
 }

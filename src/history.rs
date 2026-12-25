@@ -54,7 +54,7 @@ impl HistoryStore {
             route: route.to_owned(),
             duration_ms: started.elapsed().as_millis() as u64,
             error: if route == "blocked" {
-                Some("因凭据请求头或敏感 URL 被本地策略拦截".to_string())
+                Some("因 URL 内嵌凭据或异常请求体被本地策略拦截".to_string())
             } else {
                 status.is_server_error().then(|| format!("HTTP {}", status.as_u16()))
             },
@@ -106,12 +106,46 @@ impl HistoryStore {
     }
 }
 
-pub(crate) fn tls_handshake_error(error: &dyn std::fmt::Display) -> &'static str {
+pub(crate) fn is_peer_closed_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    ) {
+        return true;
+    }
     let text = error.to_string().to_ascii_lowercase();
-    if text.contains("unknownissuer") || text.contains("unknown ca") || text.contains("unknownca") || text.contains("certificate") || text.contains("alertreceived(unknownca)") || text.contains("received fatal alert: unknownca") {
+    text.contains("unexpected eof")
+        || text.contains("unexpected end")
+        || text.contains("handshake eof")
+        || text.contains("connection reset")
+        || text.contains("kind(unexpectedeof)")
+        || text.contains("closenotify")
+        || text.contains("os error 10054")
+        || text.contains("os error 10053")
+}
+
+pub(crate) fn tls_handshake_error_for_stage(
+    error: &std::io::Error,
+    after_client_hello: bool,
+) -> &'static str {
+    let text = error.to_string().to_ascii_lowercase();
+    if text.contains("unknownissuer")
+        || text.contains("unknown ca")
+        || text.contains("unknownca")
+        || text.contains("certificate")
+        || text.contains("alertreceived(unknownca)")
+        || text.contains("received fatal alert: unknownca")
+    {
         "客户端不信任代理 Root CA"
-    } else if text.contains("unexpected eof") || text.contains("unexpected end") || text.contains("handshake eof") || text.contains("connection reset") || text.contains("kind(unexpectedeof)") {
-        "客户端在 TLS 握手完成前关闭连接"
+    } else if is_peer_closed_error(error) {
+        if after_client_hello {
+            "客户端可能不信任代理 Root CA（证书校验后关闭连接）"
+        } else {
+            "客户端在 TLS 握手完成前关闭连接"
+        }
     } else {
         "TLS 握手失败"
     }
@@ -176,5 +210,38 @@ mod tests {
         });
         history.clear();
         assert!(history.snapshot().is_empty());
+    }
+
+    #[test]
+    fn tls_handshake_error_distinguishes_post_cert_eof_and_windows_reset() {
+        let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "tls handshake eof");
+        assert_eq!(
+            tls_handshake_error_for_stage(&eof, false),
+            "客户端在 TLS 握手完成前关闭连接"
+        );
+        assert!(
+            tls_handshake_error_for_stage(&eof, true).contains("Root CA"),
+            "post-ClientHello EOF should hint at Root CA / cert rejection"
+        );
+        let win_reset = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "远程主机强迫关闭了一个现有的连接。 (os error 10054)",
+        );
+        assert!(
+            tls_handshake_error_for_stage(&win_reset, true).contains("Root CA"),
+            "localized Windows ConnectionReset after cert should hint at Root CA / cert rejection"
+        );
+        assert_eq!(
+            tls_handshake_error_for_stage(&win_reset, false),
+            "客户端在 TLS 握手完成前关闭连接"
+        );
+        let close_notify = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "received fatal alert: CloseNotify",
+        );
+        assert!(
+            tls_handshake_error_for_stage(&close_notify, true).contains("Root CA"),
+            "post-ClientHello CloseNotify should hint at Root CA / cert rejection"
+        );
     }
 }

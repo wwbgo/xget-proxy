@@ -321,8 +321,12 @@ impl ProxyController {
         let (requested, _) = listener_addresses(cfg)?;
         let router = Arc::new(Router::from_config(&cfg.routing, &cfg.xget.nodes));
         let stats = Arc::new(ProxyStats::default());
-        let engine = Arc::new(UpstreamEngine::new_with_history(
-            cfg.xget.clone(), router.clone(), stats.clone(), self.history.clone(),
+        let engine = Arc::new(UpstreamEngine::new_with_options(
+            cfg.xget.clone(),
+            router.clone(),
+            stats.clone(),
+            self.history.clone(),
+            cfg.proxy.passthrough_proxy.clone(),
         )?);
         let mode_a = if let Some(endpoint) = requested.forward {
             let listener = sockets.bind(endpoint, false).await?;
@@ -583,7 +587,31 @@ impl ProxyController {
             .filter(|s| !s.is_empty());
         new_cfg.xget.max_concurrency = new_cfg.xget.max_concurrency.clamp(1, 32);
 
-        listener_addresses(&new_cfg)?;
+        let (validated_addrs, _) = listener_addresses(&new_cfg)?;
+        if let (Some(forward_addr), Some(pp)) =
+            (validated_addrs.forward, new_cfg.proxy.passthrough_proxy.as_deref())
+        {
+            let parsed_pp = url::Url::parse(pp).context("直通上游代理 URL 无效")?;
+            anyhow::ensure!(
+                matches!(parsed_pp.scheme(), "http" | "https") && parsed_pp.host_str().is_some(),
+                "直通上游代理必须使用 http:// 或 https:// 且包含主机地址"
+            );
+            let pp_port = parsed_pp.port_or_known_default().unwrap_or(80);
+            let pp_host = parsed_pp.host_str().unwrap_or_default().trim_matches(['[', ']']);
+            let same_loopback = (pp_host.eq_ignore_ascii_case("localhost")
+                && matches!(
+                    forward_addr.ip(),
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                        | std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                ))
+                || pp_host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip == forward_addr.ip());
+            anyhow::ensure!(
+                !(same_loopback && pp_port == forward_addr.port()),
+                "直通上游代理不能指向 xget-proxy 自身的监听地址"
+            );
+        }
         for node in &new_cfg.xget.nodes {
             let parsed = url::Url::parse(node).context("Xget 节点 URL 无效")?;
             anyhow::ensure!(parsed.host_str().is_some() && parsed.username().is_empty() && parsed.password().is_none()
@@ -594,7 +622,13 @@ impl ProxyController {
         new_cfg.last_proxy_enabled = old_cfg.last_proxy_enabled;
         anyhow::ensure!(new_cfg.ca.dir == old_cfg.ca.dir, "CA 目录只能在程序重新启动前通过 TOML 修改");
         let router = Arc::new(Router::from_config(&new_cfg.routing, &new_cfg.xget.nodes));
-        UpstreamEngine::new(new_cfg.xget.clone(), router, Arc::new(ProxyStats::default()))?;
+        UpstreamEngine::new_with_options(
+            new_cfg.xget.clone(),
+            router,
+            Arc::new(ProxyStats::default()),
+            Arc::new(HistoryStore::default()),
+            new_cfg.proxy.passthrough_proxy.clone(),
+        )?;
         let pending = save_to_disk.then(|| self.stage_config(&new_cfg)).transpose()?;
         let old_addresses = runtime.as_ref().filter(|h| !h.join_handle.is_finished()).map(|h| h.addresses);
         if let Some(old_addresses) = old_addresses {

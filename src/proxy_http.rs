@@ -1,6 +1,6 @@
 use crate::ca::{self, CertAuthority, CA_CRL_PATH};
 use crate::config::ForwardProxyConfig;
-use crate::history::tls_handshake_error;
+use crate::history::{is_peer_closed_error, tls_handshake_error_for_stage};
 use crate::router::Router;
 use crate::upstream::{full_body, text_response, BoxBody, UpstreamEngine};
 use anyhow::{anyhow, Context, Result};
@@ -12,14 +12,16 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 use tracing::{debug, info, warn};
 use url::Url;
 
@@ -428,7 +430,65 @@ async fn serve_connect_tunnel(tunnel: ConnectTunnel, executor: ScopedExecutor) {
         tunnel_passthrough(upgraded, &host, port, &state, started).await
     };
     if let Err(e) = result {
-        debug!(host = %host, port, error = %e, "CONNECT tunnel ended");
+        debug!(host = %host, port, error = %format!("{e:#}"), "CONNECT tunnel ended");
+    }
+}
+
+struct FirstByteObserverIo<T> {
+    inner: T,
+    saw_bytes: bool,
+    shared_saw_bytes: Arc<AtomicBool>,
+}
+
+impl<T> FirstByteObserverIo<T> {
+    fn new(inner: T, shared_saw_bytes: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            saw_bytes: false,
+            shared_saw_bytes,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for FirstByteObserverIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.saw_bytes {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            if buf.filled().len() > before {
+                self.saw_bytes = true;
+                self.shared_saw_bytes.store(true, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for FirstByteObserverIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -443,24 +503,46 @@ async fn serve_mitm_tunnel(
     let server_cfg = state
         .ca
         .build_connect_server_config_with_crl(fallback_host.clone(), crl_urls)?;
-    let acceptor = TlsAcceptor::from(server_cfg);
-    let tls_stream = tokio::time::timeout(
-        state.engine.connect_timeout(),
-        acceptor.accept(TokioIo::new(upgraded)),
-    )
-    .await
-    .map_err(|_| {
-        state.engine.history.record_connection(
-            "TLS", &fallback_host, "tls", started, Some("TLS 握手超时"),
-        );
-        anyhow!("TLS handshake timed out")
-    })?
-    .inspect_err(|e| {
-        state.engine.history.record_connection(
-            "TLS", &fallback_host, "tls", started, Some(tls_handshake_error(e)),
-        );
+    let saw_bytes = Arc::new(AtomicBool::new(false));
+    let observed_io = FirstByteObserverIo::new(TokioIo::new(upgraded), saw_bytes.clone());
+    let mut after_client_hello = false;
+    let tls_stream = match tokio::time::timeout(state.engine.connect_timeout(), async {
+        let hello =
+            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), observed_io).await?;
+        after_client_hello = true;
+        hello.into_stream(server_cfg).await
     })
-    .context("TLS handshake failed")?;
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            if !after_client_hello
+                && !saw_bytes.load(Ordering::Relaxed)
+                && is_peer_closed_error(&e)
+            {
+                debug!(host = %fallback_host, "idle CONNECT tunnel closed before ClientHello");
+                return Ok(());
+            }
+            state.engine.history.record_connection(
+                "TLS",
+                &fallback_host,
+                "tls",
+                started,
+                Some(tls_handshake_error_for_stage(&e, after_client_hello)),
+            );
+            return Err(anyhow::Error::new(e).context("TLS handshake failed"));
+        }
+        Err(_) => {
+            state.engine.history.record_connection(
+                "TLS",
+                &fallback_host,
+                "tls",
+                started,
+                Some("TLS 握手超时"),
+            );
+            return Err(anyhow!("TLS handshake timed out"));
+        }
+    };
 
     let sni_host = tls_stream
         .get_ref()

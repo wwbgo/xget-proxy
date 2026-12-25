@@ -298,10 +298,12 @@ async fn run_server(
 
     let router = Arc::new(Router::from_config(&cfg.routing, &cfg.xget.nodes));
     let stats = Arc::new(ProxyStats::default());
-    let engine = Arc::new(UpstreamEngine::new(
+    let engine = Arc::new(UpstreamEngine::new_with_options(
         cfg.xget.clone(),
         router.clone(),
         stats,
+        Arc::new(xget_proxy::history::HistoryStore::default()),
+        cfg.proxy.passthrough_proxy.clone(),
     )?);
 
     info!(

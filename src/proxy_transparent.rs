@@ -1,6 +1,6 @@
 use crate::ca::{self, CertAuthority, CA_CRL_PATH};
 use crate::config::TransparentConfig;
-use crate::history::tls_handshake_error;
+use crate::history::{is_peer_closed_error, tls_handshake_error_for_stage};
 use crate::proxy_http::{crl_http_response, extract_request_host, ScopedExecutor};
 use crate::upstream::{text_response, UpstreamEngine};
 use anyhow::{anyhow, Context, Result};
@@ -267,18 +267,60 @@ async fn serve_https_loop(
                 let executor = executor.clone();
                 connections.spawn(async move {
                     let started = Instant::now();
+                    let handshake_deadline =
+                        tokio::time::Instant::now() + engine.connect_timeout();
                     let mut sni = None;
-                    let tls_stream = match tokio::time::timeout(engine.connect_timeout(), async {
+                    let mut after_client_hello = false;
+                    let mut peek_buf = [0u8; 1];
+                    match tokio::time::timeout_at(handshake_deadline, stream.peek(&mut peek_buf)).await {
+                        Ok(Ok(0)) => {
+                            debug!(peer = %peer, "Mode B idle TLS connection closed before ClientHello");
+                            return;
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) if is_peer_closed_error(&e) => {
+                            debug!(peer = %peer, error = %e, "Mode B idle TLS connection reset before ClientHello");
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            debug!(peer = %peer, error = %e, "Mode B TLS peek failed");
+                            engine.history.record_connection(
+                                "TLS",
+                                &local_addr.to_string(),
+                                "tls",
+                                started,
+                                Some(tls_handshake_error_for_stage(&e, false)),
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(peer = %peer, "Mode B TLS handshake timed out");
+                            engine.history.record_connection(
+                                "TLS",
+                                &local_addr.to_string(),
+                                "tls",
+                                started,
+                                Some("TLS 握手超时"),
+                            );
+                            return;
+                        }
+                    }
+                    let tls_stream = match tokio::time::timeout_at(handshake_deadline, async {
                         let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
                         sni = hello.client_hello().server_name().map(str::to_owned);
+                        after_client_hello = true;
                         hello.into_stream(tls_cfg).await
                     }).await {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
-                            debug!(peer = %peer, error = %e, "Mode B TLS handshake failed");
+                            debug!(peer = %peer, error = %e, after_client_hello, "Mode B TLS handshake failed");
                             let host = sni.unwrap_or_else(|| local_addr.to_string());
                             engine.history.record_connection(
-                                "TLS", &host, "tls", started, Some(tls_handshake_error(&e)),
+                                "TLS",
+                                &host,
+                                "tls",
+                                started,
+                                Some(tls_handshake_error_for_stage(&e, after_client_hello)),
                             );
                             return;
                         }

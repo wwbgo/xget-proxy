@@ -6,7 +6,10 @@ use rcgen::{
     CrlDistributionPoint, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair,
     KeyUsagePurpose, SerialNumber,
 };
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{
+    ClientHello, ProducesTickets, ResolvesServerCert, ServerSessionMemoryCache,
+    StoresServerSessions,
+};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -81,6 +84,8 @@ pub struct CertAuthority {
     ca_key: KeyPair,
     cache: DashMap<(String, Vec<String>), CachedLeaf>,
     crl_cache: RwLock<CrlCacheState>,
+    ticketer: Arc<dyn ProducesTickets>,
+    session_storage: Arc<dyn StoresServerSessions>,
 }
 
 impl std::fmt::Debug for CertAuthority {
@@ -170,6 +175,9 @@ impl CertAuthority {
             .with_context(|| format!("failed to write {}", key_path.display()))?;
 
         let ca_fingerprint = compute_sha256_fingerprint(ca_cert_der.as_ref());
+        let ticketer = rustls::crypto::ring::Ticketer::new()
+            .map_err(|e| anyhow!("failed to initialize TLS session ticketer: {e}"))?;
+        let session_storage = ServerSessionMemoryCache::new(512);
         Ok(Self {
             ca_dir: dir.to_path_buf(),
             ca_cert_pem,
@@ -179,6 +187,8 @@ impl CertAuthority {
             ca_key,
             cache: DashMap::new(),
             crl_cache: RwLock::new(CrlCacheState::default()),
+            ticketer,
+            session_storage,
         })
     }
 
@@ -206,6 +216,9 @@ impl CertAuthority {
             .context("failed to reconstruct CA signing handle")?;
 
         let ca_fingerprint = compute_sha256_fingerprint(ca_cert_der.as_ref());
+        let ticketer = rustls::crypto::ring::Ticketer::new()
+            .map_err(|e| anyhow!("failed to initialize TLS session ticketer: {e}"))?;
+        let session_storage = ServerSessionMemoryCache::new(512);
         Ok(Self {
             ca_dir: dir.to_path_buf(),
             ca_cert_pem,
@@ -215,6 +228,8 @@ impl CertAuthority {
             ca_key,
             cache: DashMap::new(),
             crl_cache: RwLock::new(CrlCacheState::default()),
+            ticketer,
+            session_storage,
         })
     }
 
@@ -295,10 +310,8 @@ impl CertAuthority {
         params.is_ca = IsCa::NoCa;
         params.use_authority_key_identifier_extension = true;
         params.key_identifier_method = KeyIdMethod::Sha256;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
+        // RFC 5480: ECDSA TLS server certificates use digitalSignature only (not RSA keyEncipherment).
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         if !normalized_crl_urls.is_empty() {
             params.crl_distribution_points = vec![CrlDistributionPoint {
@@ -359,6 +372,8 @@ impl CertAuthority {
             .with_no_client_auth()
             .with_cert_resolver(resolver);
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        cfg.ticketer = self.ticketer.clone();
+        cfg.session_storage = self.session_storage.clone();
         Ok(Arc::new(cfg))
     }
 
@@ -385,6 +400,8 @@ impl CertAuthority {
             .with_no_client_auth()
             .with_cert_resolver(resolver);
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        cfg.ticketer = self.ticketer.clone();
+        cfg.session_storage = self.session_storage.clone();
         Ok(Arc::new(cfg))
     }
 }
@@ -890,6 +907,51 @@ mod tests {
                 UnixTime::now(),
             )
             .expect("leaf cert must verify against reloaded Root CA");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ecdsa_leaf_cert_sets_digital_signature_without_rsa_key_encipherment() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "xget_proxy_ku_test_{:032x}",
+            rand::random::<u128>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ca = CertAuthority::generate_and_save(&dir).unwrap();
+        let leaf = ca.get_or_issue("github.com").unwrap();
+        let der = leaf.cert[0].as_ref();
+
+        // OID 2.5.29.15 (keyUsage) = 06 03 55 1d 0f
+        // Extension value is OCTET STRING containing BIT STRING (tag 0x03).
+        // For ECDSA (RFC 5480), keyUsage must set digitalSignature (bit 0 = 0x80) only,
+        // without RSA-only keyEncipherment (bit 2 = 0x20).
+        let ku_oid = [0x06, 0x03, 0x55, 0x1d, 0x0f];
+        let pos = der
+            .windows(ku_oid.len())
+            .position(|w| w == ku_oid)
+            .expect("leaf cert must contain KeyUsage extension");
+        let window = &der[pos..der.len().min(pos + 24)];
+        let bitstring_pos = window
+            .windows(2)
+            .position(|w| w[0] == 0x03 && (w[1] == 0x02 || w[1] == 0x03))
+            .expect("KeyUsage extension must contain a BIT STRING");
+        assert_eq!(
+            window.get(bitstring_pos + 2).copied(),
+            Some(0x07),
+            "ECDSA leaf cert KeyUsage BIT STRING should have 7 unused bits, got {:02x?}",
+            window
+        );
+        let ku_first_byte = window
+            .get(bitstring_pos + 3)
+            .copied()
+            .expect("KeyUsage BIT STRING missing value byte");
+        assert_eq!(
+            ku_first_byte, 0x80,
+            "ECDSA leaf cert KeyUsage should be digitalSignature (0x80) only, got 0x{:02x} in {:02x?}",
+            ku_first_byte, window
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
